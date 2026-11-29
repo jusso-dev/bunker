@@ -115,6 +115,7 @@ export async function verifyGatewayRequest(
   }
   // Consume in an independent committed transaction: rejected API requests cannot replay.
   await transaction(async (db) => {
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [proof.jti]);
     await db.query(
       "DELETE FROM gateway_nonces WHERE id IN (SELECT id FROM gateway_nonces WHERE expires_at < clock_timestamp() ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)",
     );
