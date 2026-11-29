@@ -17,6 +17,15 @@ import urllib.request
 import zipfile
 
 REPOSITORY = 'jusso-dev/bunker'
+MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if urllib.parse.urlsplit(resolved).scheme.lower() != 'https':
+            raise ValueError('release download redirected away from HTTPS')
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 def target():
@@ -35,11 +44,20 @@ def fetch(base, name, destination):
     if pathlib.Path(base).is_dir() or not url.scheme:
         shutil.copyfile(pathlib.Path(base) / name, destination)
     elif url.scheme == 'https':
-        with urllib.request.urlopen(base.rstrip('/') + '/' + name, timeout=60) as response:
-            if urllib.parse.urlsplit(response.url).scheme != 'https':
+        opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+        with opener.open(base.rstrip('/') + '/' + name, timeout=60) as response:
+            if urllib.parse.urlsplit(response.url).scheme.lower() != 'https':
                 raise ValueError('release download redirected away from HTTPS')
+            total = 0
             with destination.open('wb') as output:
-                shutil.copyfileobj(response, output)
+                while True:
+                    chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise ValueError('release download exceeds size limit')
+                    output.write(chunk)
     else:
         raise ValueError('release base must be HTTPS or an explicit local fixture directory')
 

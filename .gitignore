@@ -11,3 +11,5 @@ site/
 /fuzz/artifacts/
 /fuzz/coverage/
 /.docs-site/
+__pycache__/
+*.py[cod]

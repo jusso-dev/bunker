@@ -8,7 +8,7 @@ use std::{
 /// Scheduler tick slack added to the latest on-time cycle before a backup counts as missed.
 pub const MISSED_BACKUP_GRACE_SECONDS: u64 = 60;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     /// Explicit opt-in to existing global agent setup capture. No ambient HOME lookup.

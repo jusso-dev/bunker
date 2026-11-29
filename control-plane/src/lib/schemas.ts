@@ -196,6 +196,11 @@ export const hostJitterAllowanceMinutes = 1;
 export function missedBackupError(
   p: Pick<Policy, "intervalMinutes" | "missedBackupMinutes">,
 ): string | null {
+  if (
+    !Number.isFinite(p.intervalMinutes) ||
+    !Number.isFinite(p.missedBackupMinutes)
+  )
+    return "Backup interval and missed backup threshold must be valid numbers";
   const onTime = p.intervalMinutes + hostJitterAllowanceMinutes;
   if (p.missedBackupMinutes > onTime) return null;
   return `Missed backup threshold must be more than ${onTime} minutes (the backup interval plus ${hostJitterAllowanceMinutes} minute of scheduling jitter), or every on-time backup is reported as missed`;

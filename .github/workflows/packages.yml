@@ -38,9 +38,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+      - name: Verify release tag matches workspace version
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          python -c "import os, tomllib; expected = os.environ['REF'].removeprefix('refs/tags/v'); actual = tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version']; assert actual == expected, f'tag {expected} != Cargo.toml {actual}'"
       - run: cargo build --locked --release --package bunker --target ${{ matrix.target }}
       - name: Stage binary, source dependency SBOM and archive
-        run: python packaging/scripts/package.py --target ${{ matrix.target }} --output dist
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+        run: python packaging/scripts/package.py --target ${{ matrix.target }} --output dist --expected-version "${REF#refs/tags/v}"
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |

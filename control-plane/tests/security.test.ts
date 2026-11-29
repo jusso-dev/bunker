@@ -116,3 +116,17 @@ test("restore evidence accepts legacy and tri-state reports but rejects false su
       false,
     );
 });
+
+test("clearSessionCookieHeader includes Secure for HTTPS origins", async () => {
+  const { clearSessionCookieHeader } = await import("../src/lib/api");
+  const prior = process.env.BUNKER_ORIGIN;
+  try {
+    process.env.BUNKER_ORIGIN = "https://console.example.test";
+    assert.match(clearSessionCookieHeader()["Set-Cookie"], /; Secure$/);
+    process.env.BUNKER_ORIGIN = "http://localhost:3000";
+    assert.doesNotMatch(clearSessionCookieHeader()["Set-Cookie"], /Secure/);
+  } finally {
+    if (prior === undefined) delete process.env.BUNKER_ORIGIN;
+    else process.env.BUNKER_ORIGIN = prior;
+  }
+});

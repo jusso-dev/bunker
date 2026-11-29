@@ -2,8 +2,8 @@
 {{- if not .Values.notifications.httpsCIDRs }}
 {{- fail "notifications.httpsCIDRs must explicitly approve receiver networks" }}
 {{- end }}
-{{- if or (eq .Values.notifications.configSecret .Values.notifications.signingSecret) (eq .Values.notifications.configSecret .Values.identitySecret) (eq .Values.notifications.signingSecret .Values.identitySecret) }}
-{{- fail "notification config, signing and identity Secrets must be separate" }}
+{{- if or (eq .Values.notifications.configSecret .Values.notifications.signingSecret) (eq .Values.notifications.configSecret .Values.identitySecret) (eq .Values.notifications.signingSecret .Values.identitySecret) (eq .Values.notifications.configSecret .Values.existingSecret) (eq .Values.notifications.signingSecret .Values.existingSecret) }}
+{{- fail "notification config, signing, identity, and database Secrets must be separate" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -19,6 +19,10 @@ spec:
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -28,6 +32,7 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
       containers:
         - name: notifications
           image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}

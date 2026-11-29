@@ -37,6 +37,7 @@ nav:
   - Decisions:
       - Stack proposal: adr/0001-stack.md
       - New-machine rebuild proposal: adr/0002-agent-rebuild.md
+      - Verified TLS gateway and identity: adr/0003-production-identity.md
   - Requirements: requirements.md
 validation:
   links:

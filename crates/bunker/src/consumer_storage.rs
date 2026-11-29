@@ -177,7 +177,7 @@ impl ConsumerEvidence {
         Ok(evidence)
     }
     pub fn to_vec(&self) -> Result<Vec<u8>> {
-        self.validate()?;
+        self.validate_fields()?;
         let bytes =
             serde_json::to_vec(self).map_err(|_| anyhow!("consumer evidence encoding failed"))?;
         ensure!(
@@ -187,44 +187,52 @@ impl ConsumerEvidence {
         Ok(bytes)
     }
     fn validate(&self) -> Result<()> {
+        let _ = self.to_vec()?;
+        Ok(())
+    }
+    fn validate_fields(&self) -> Result<()> {
         ensure!(
             self.version == 1 && self.objects.len() <= MAX_PROOFS,
             "invalid consumer evidence version or count"
         );
         validate_location(&self.location)?;
         for (path, proof) in &self.objects {
-            validate_path(path)?;
-            validate_id(&proof.file_id)?;
-            ensure!(
-                proof.bytes > 0 && proof.bytes <= MAX_OBJECT && is_hash(&proof.blake3),
-                "invalid consumer object proof"
-            );
-            match &proof.revision {
-                Revision::Google { revision_id } => {
-                    ensure!(
-                        self.location.service == "gdrive",
-                        "consumer evidence provider mismatch"
-                    );
-                    validate_id(revision_id)?;
-                }
-                Revision::OneDrive { etag, ctag } => {
-                    ensure!(
-                        self.location.service == "onedrive",
-                        "consumer evidence provider mismatch"
-                    );
-                    validate_tag(etag)?;
-                    validate_tag(ctag)?;
-                }
-            }
+            validate_proof(&self.location, path, proof)?;
         }
-        let encoded =
-            serde_json::to_vec(self).map_err(|_| anyhow!("consumer evidence encoding failed"))?;
-        ensure!(
-            encoded.len() <= MAX_EVIDENCE,
-            "consumer evidence exceeds limit"
-        );
         Ok(())
     }
+}
+fn validate_proof(location: &ConsumerLocation, path: &str, proof: &ObjectProof) -> Result<()> {
+    validate_path(path)?;
+    validate_id(&proof.file_id)?;
+    ensure!(
+        proof.bytes > 0 && proof.bytes <= MAX_OBJECT && is_hash(&proof.blake3),
+        "invalid consumer object proof"
+    );
+    match &proof.revision {
+        Revision::Google { revision_id } => {
+            ensure!(
+                location.service == "gdrive",
+                "consumer evidence provider mismatch"
+            );
+            validate_id(revision_id)?;
+        }
+        Revision::OneDrive { etag, ctag } => {
+            ensure!(
+                location.service == "onedrive",
+                "consumer evidence provider mismatch"
+            );
+            validate_tag(etag)?;
+            validate_tag(ctag)?;
+        }
+    }
+    Ok(())
+}
+
+struct EvidenceState {
+    data: ConsumerEvidence,
+    encoded_bytes: usize,
+    dirty: bool,
 }
 
 struct OAuth {
@@ -240,7 +248,7 @@ struct OAuth {
 struct Inner {
     location: ConsumerLocation,
     oauth: Mutex<OAuth>,
-    evidence: Mutex<ConsumerEvidence>,
+    evidence: Mutex<EvidenceState>,
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
     tokens: Arc<dyn RefreshTokenSink>,
@@ -393,20 +401,24 @@ impl ConsumerBackend {
             !recovery_only || evidence.is_some(),
             "recovery requires saved external consumer evidence"
         );
-        let evidence = match evidence {
+        let (evidence, encoded_bytes) = match evidence {
             Some(saved) => {
-                saved.validate()?;
+                let encoded = saved.to_vec()?;
                 ensure!(
                     saved.location == location,
                     "consumer evidence location mismatch"
                 );
-                saved.clone()
+                (saved.clone(), encoded.len())
             }
-            None => ConsumerEvidence {
-                version: 1,
-                location: location.clone(),
-                objects: BTreeMap::new(),
-            },
+            None => {
+                let fresh = ConsumerEvidence {
+                    version: 1,
+                    location: location.clone(),
+                    objects: BTreeMap::new(),
+                };
+                let encoded_bytes = fresh.to_vec()?.len();
+                (fresh, encoded_bytes)
+            }
         };
         Ok(Self(Arc::new(Inner {
             location,
@@ -420,7 +432,11 @@ impl ConsumerBackend {
                 pending_finish: false,
                 refresh_uncertain: false,
             }),
-            evidence: Mutex::new(evidence),
+            evidence: Mutex::new(EvidenceState {
+                data: evidence,
+                encoded_bytes,
+                dirty: false,
+            }),
             transport,
             clock,
             tokens,
@@ -436,6 +452,7 @@ impl ConsumerBackend {
             .evidence
             .lock()
             .map_err(|_| anyhow!("consumer evidence lock failed"))?
+            .data
             .clone())
     }
     fn send(&self, request: Request) -> Result<Response> {
@@ -963,6 +980,7 @@ impl ConsumerBackend {
             .evidence
             .lock()
             .map_err(|_| anyhow!("consumer evidence lock failed"))?
+            .data
             .objects
             .get(path)
             .cloned()
@@ -986,21 +1004,24 @@ impl ConsumerBackend {
             .evidence
             .lock()
             .map_err(|_| anyhow!("consumer evidence lock failed"))?;
-        if let Some(proof) = evidence.objects.get(path) {
+        if let Some(proof) = evidence.data.objects.get(path) {
             ensure!(
                 proof.bytes == bytes.len() as u64
                     && proof.blake3 == blake3::hash(&bytes).to_hex().as_str(),
                 "consumer object conflicts with saved ciphertext"
             );
             self.read_proof(proof, bytes.len() as u64)?;
+            if !evidence.dirty {
+                return Ok(());
+            }
         } else {
             ensure!(
-                evidence.objects.len() < MAX_PROOFS,
+                evidence.data.objects.len() < MAX_PROOFS,
                 "consumer proof count limit reached"
             );
             // Reserve worst-case proof budget BEFORE any upload, including maximum ID lengths.
             ensure!(
-                evidence.to_vec()?.len() + 16384 <= MAX_EVIDENCE,
+                evidence.encoded_bytes + 16384 <= MAX_EVIDENCE,
                 "consumer proof budget exhausted"
             );
             self.verify_root()?;
@@ -1010,14 +1031,32 @@ impl ConsumerBackend {
                 self.upload_graph(&bytes)?
             };
             self.read_proof(&proof, bytes.len() as u64)?;
-            evidence.objects.insert(path.to_owned(), proof);
+            validate_proof(&evidence.data.location, path, &proof)?;
+            let entry_bytes = serde_json::to_vec(path)
+                .map_err(|_| anyhow!("consumer evidence encoding failed"))?
+                .len()
+                + serde_json::to_vec(&proof)
+                    .map_err(|_| anyhow!("consumer evidence encoding failed"))?
+                    .len()
+                + if evidence.data.objects.is_empty() {
+                    1
+                } else {
+                    2
+                };
+            ensure!(
+                evidence.encoded_bytes + entry_bytes <= MAX_EVIDENCE,
+                "consumer evidence exceeds limit"
+            );
+            evidence.data.objects.insert(path.to_owned(), proof);
+            evidence.encoded_bytes += entry_bytes;
+            evidence.dirty = true;
         }
-        evidence.validate()?;
-        self.0.sink.persist(&evidence).map_err(|_| {
+        self.0.sink.persist(&evidence.data).map_err(|_| {
             anyhow!(
                 "consumer evidence persistence failed; do not acknowledge checkpoint publication"
             )
         })?;
+        evidence.dirty = false;
         Ok(())
     }
 }

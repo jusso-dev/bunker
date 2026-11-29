@@ -218,15 +218,12 @@ impl crate::checkpoint::RemoteStore for TransferStore {
             .map_err(|_| anyhow::anyhow!("remote object unavailable"))
     }
     async fn create_verified(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
-        let wait = self.reserve(bytes.len() as u64, Instant::now());
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
         copy_verified_with(
             &self.operator,
             path,
             bytes,
             self.limits.multipart_chunk_bytes,
+            Some(self),
         )
         .await
     }
@@ -386,7 +383,7 @@ pub async fn replicate_selected(
     Ok(count)
 }
 pub(crate) async fn copy_verified(operator: &Operator, path: &str, bytes: Vec<u8>) -> Result<()> {
-    copy_verified_with(operator, path, bytes, None).await
+    copy_verified_with(operator, path, bytes, None, None).await
 }
 /// OpenDAL carries `if_not_exists` to S3 CompleteMultipartUpload and Azure
 /// PutBlockList, so chunked uploads keep the no-overwrite guarantee.
@@ -395,6 +392,7 @@ async fn copy_verified_with(
     path: &str,
     bytes: Vec<u8>,
     chunk: Option<usize>,
+    throttle: Option<&TransferStore>,
 ) -> Result<()> {
     ensure!(
         operator.info().capability().write_with_if_not_exists,
@@ -404,22 +402,30 @@ async fn copy_verified_with(
     let maximum = bytes.len() as u64;
     match remote_read(operator, path, maximum).await {
         Ok(existing) => ensure!(
-            blake3::hash(&existing.to_vec()) == expected,
+            blake3::hash(&existing) == expected,
             "remote object differs; refusing overwrite"
         ),
         Err(error) if error.kind() == opendal::ErrorKind::NotFound => {
+            if let Some(store) = throttle {
+                let wait = store.reserve(maximum, Instant::now());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
             let mut write = operator.write_with(path, bytes).if_not_exists(true);
             if let Some(chunk) = chunk {
                 write = write.chunk(chunk);
             }
-            write
-                .await
-                .map_err(|_| anyhow::anyhow!("encrypted object upload failed"))?;
+            match write.await {
+                Ok(_) => {}
+                Err(error) if error.kind() == opendal::ErrorKind::ConditionNotMatch => {}
+                Err(_) => bail!("encrypted object upload failed"),
+            }
             let stored = remote_read(operator, path, maximum)
                 .await
                 .map_err(|_| anyhow::anyhow!("upload verification read failed"))?;
             ensure!(
-                blake3::hash(&stored.to_vec()) == expected,
+                blake3::hash(&stored) == expected,
                 "upload verification failed"
             );
         }
@@ -497,8 +503,7 @@ pub async fn recover_legacy_with_key_source(
     let staging = tempfile::tempdir_in(parent)?;
     let header = remote_read(operator, &format!("{namespace}/repository.json"), 8192)
         .await
-        .map_err(|_| anyhow::anyhow!("repository header download failed"))?
-        .to_vec();
+        .map_err(|_| anyhow::anyhow!("repository header download failed"))?;
     ensure!(
         header.len() <= 8192 && blake3::hash(&header).to_hex().as_str() == namespace,
         "repository header integrity failure"
@@ -555,8 +560,7 @@ pub async fn recover_legacy_with_key_source(
         );
         let bytes = remote_read(operator, &remote_path, 64 * 1024 * 1024)
             .await
-            .map_err(|_| anyhow::anyhow!("snapshot download failed"))?
-            .to_vec();
+            .map_err(|_| anyhow::anyhow!("snapshot download failed"))?;
         ensure!(
             bytes.len() <= 64 * 1024 * 1024,
             "snapshot exceeds size limit"
@@ -587,8 +591,7 @@ pub async fn recover_legacy_with_key_source(
                 8 * 1024 * 1024 + 40,
             )
             .await
-            .map_err(|_| anyhow::anyhow!("chunk download failed"))?
-            .to_vec();
+            .map_err(|_| anyhow::anyhow!("chunk download failed"))?;
             ensure!(
                 data.len() <= 8 * 1024 * 1024 + 40,
                 "chunk exceeds size limit"
@@ -1175,6 +1178,44 @@ upload_bytes_per_second = 1048576
             assert_eq!(requests.len(), 1);
             assert!(requests[0].0.contains("sig=fixture-explicit-sas"));
             assert!(requests[0].1.is_empty());
+        });
+    }
+
+    #[test]
+    fn transfer_store_does_not_throttle_existing_remote_objects() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let operator = Operator::new(
+                opendal::services::Fs::default().root(&root.path().display().to_string()),
+            )
+            .unwrap();
+            // 64 KiB/s limit: a 256 KiB upload would take 4 seconds if throttled on every call.
+            let store = TransferStore::new(
+                operator,
+                TransferLimits {
+                    upload_bytes_per_second: Some(64 * 1024),
+                    ..TransferLimits::default()
+                },
+            );
+            let payload = vec![0x5a; 256 * 1024];
+            use crate::checkpoint::RemoteStore;
+            // First upload creates the object (no wait yet, reserves next_start = now + 4s).
+            store
+                .create_verified("chunks/existing", payload.clone())
+                .await
+                .unwrap();
+            // Repeated verification of an already-existing object must not sleep 4 seconds.
+            let started = Instant::now();
+            store
+                .create_verified("chunks/existing", payload)
+                .await
+                .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "existing object verification was unexpectedly throttled for {:?}",
+                started.elapsed()
+            );
         });
     }
 }

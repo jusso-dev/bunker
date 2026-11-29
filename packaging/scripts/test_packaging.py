@@ -159,6 +159,39 @@ class ReleaseBootstrap(unittest.TestCase):
                 bootstrap.bootstrap('1.2.3', self.prefix, str(self.release))
         self.assertFalse(self.prefix.exists())
 
+    def test_https_redirect_handler_rejects_downgrade_before_following(self):
+        handler = bootstrap._HttpsOnlyRedirectHandler()
+        req = bootstrap.urllib.request.Request('https://releases.example.test/v1.2.3/bunker.tar.gz')
+        with self.assertRaisesRegex(ValueError, 'redirected away from HTTPS'):
+            handler.redirect_request(req, None, 302, 'Found', {}, 'http://mirror.example.test/bunker.tar.gz')
+        # Relative protocol downgrade (// with http base is impossible here, but explicit http:// is rejected)
+        with self.assertRaisesRegex(ValueError, 'redirected away from HTTPS'):
+            handler.redirect_request(req, None, 307, 'Temporary Redirect', {}, 'HTTP://mirror.example.test/hop')
+        # HTTPS target (including relative path) is allowed
+        next_req = handler.redirect_request(req, None, 302, 'Found', {}, '/objects/bunker.tar.gz')
+        self.assertEqual(next_req.full_url, 'https://releases.example.test/objects/bunker.tar.gz')
+        with self.assertRaisesRegex(ValueError, 'must be HTTPS'):
+            bootstrap.fetch('http://insecure.example.test/release', 'bunker.tar.gz', self.root / 'out')
+
+    def test_package_rejects_mismatched_expected_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            selected = 'x86_64-unknown-linux-gnu'
+            binary = root / selected / 'release' / 'bunker'
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'fixture binary')
+            metadata = {'target_directory': str(root), 'workspace_members': ['bunker-id'],
+                        'packages': [{'name': 'bunker', 'id': 'bunker-id', 'version': '1.2.3'}],
+                        'resolve': {'nodes': []}}
+            dist = root / 'dist'
+            with patch.object(sys, 'argv', ['package.py', '--target', selected, '--output', str(dist), '--expected-version', '9.9.9']), \
+                 patch.object(package.subprocess, 'check_output', return_value=json.dumps(metadata).encode()), \
+                 patch('sys.stderr', new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as cm:
+                    package.main()
+            self.assertNotEqual(cm.exception.code, 0)
+            self.assertIn('does not match expected version 9.9.9', err.getvalue())
+
     def test_absent_gh_warns_and_unsafe_installer_member_is_rejected(self):
         self.fixture(bootstrap.target())
         with patch.object(bootstrap.shutil, 'which', return_value=None), \

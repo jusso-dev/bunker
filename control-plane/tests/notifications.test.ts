@@ -35,6 +35,7 @@ test("SSRF guard accepts only public unicast addresses and HTTPS URLs without cr
     "100.64.0.1",
     "198.19.1.1",
     "192.0.0.9",
+    "192.0.2.1",
     "203.0.113.1",
     "0.0.0.0",
     "224.0.0.1",
@@ -49,8 +50,8 @@ test("SSRF guard accepts only public unicast addresses and HTTPS URLs without cr
     "not-an-ip",
   ])
     assert.equal(isPublicAddress(ip), false, ip);
-  for (const ip of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"])
-    assert.equal(isPublicAddress(ip), true);
+  for (const ip of ["8.8.8.8", "1.1.1.1", "192.0.78.1", "2606:4700:4700::1111"])
+    assert.equal(isPublicAddress(ip), true, ip);
   for (const url of [
     "http://example.test",
     "https://user:password@example.test",
@@ -67,6 +68,7 @@ test("protected configuration and disposable TLS delivery", async (t) => {
   let status = 204,
     responseBytes = 0,
     hang = false,
+    truncate = false,
     requests = 0;
   const bodies: string[] = [],
     headers: import("node:http").IncomingHttpHeaders[] = [];
@@ -80,6 +82,15 @@ test("protected configuration and disposable TLS delivery", async (t) => {
         bodies.push(Buffer.concat(chunks).toString("utf8"));
         headers.push(req.headers);
         if (hang) return;
+        if (truncate) {
+          res.writeHead(200, {
+            "content-type": "text/plain",
+            "content-length": "100",
+          });
+          res.write("partial");
+          res.socket?.end();
+          return;
+        }
         res.writeHead(status, {
           location: "https://127.0.0.1/never-follow",
           "content-type": "text/plain",
@@ -194,14 +205,27 @@ test("protected configuration and disposable TLS delivery", async (t) => {
         }
       },
     );
-    await t.test("oversized and stalled responses are bounded", async () => {
+    await t.test("oversized, truncated, and stalled responses are bounded", async () => {
       status = 200;
       responseBytes = RESPONSE_LIMIT + 1;
+      const oversized = await deliver(d, "delivery-id", payload);
+      assert.equal(oversized.error, "response-too-large");
       assert.equal(
-        (await deliver(d, "delivery-id", payload)).error,
-        "response-too-large",
+        oversized.retryable,
+        false,
+        "2xx oversized responses must not cause duplicate retries",
       );
       responseBytes = 0;
+      truncate = true;
+      const start = Date.now();
+      const truncated = await deliver(d, "delivery-id", payload);
+      truncate = false;
+      assert.equal(truncated.error, "network");
+      assert.equal(truncated.retryable, true);
+      assert.ok(
+        Date.now() - start < 5000,
+        "truncated response should fail promptly rather than waiting for timeout",
+      );
       hang = true;
       assert.equal((await deliver(d, "delivery-id", payload)).error, "timeout");
       hang = false;

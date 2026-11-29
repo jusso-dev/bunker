@@ -901,15 +901,22 @@ fn capture_host_session(
     index: usize,
     home: Option<&Path>,
 ) -> Result<()> {
-    let session = state.sessions[index].clone();
+    let mut session = state.sessions[index].clone();
     if session.capture_complete {
         return Ok(());
     }
-    ensure!(
-        session.home.as_deref() == home
-            && serde_json::to_value(&session.policy)? == serde_json::to_value(policy)?,
-        "session policy or setup home changed; retry original binding"
-    );
+    if session.home.as_deref() != home || session.policy != *policy {
+        if session.workspace_snapshot.is_none() && published_session(repo, &session)?.is_none() {
+            state.sessions[index].policy = policy.clone();
+            state.sessions[index].home = home.map(Path::to_path_buf);
+            state.sessions[index].last_error = None;
+            diagnostic(state, None, "session_policy_or_home_rebound");
+            save_schedule(repo, state)?;
+            session = state.sessions[index].clone();
+        } else {
+            anyhow::bail!("session policy or setup home changed; retry original binding");
+        }
+    }
     finish_detection(repo, state)?;
     ensure!(
         state.pending_detection.is_none(),
@@ -1841,6 +1848,44 @@ mod session_tests {
         let pins = maintenance_pins(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(pins.contains(&work.snapshots[0]) && pins.contains(&retry.snapshots[0]));
         assert_eq!(state.session_receipts[0].setup_snapshots, retry.snapshots);
+    }
+
+    #[test]
+    fn failed_workspace_capture_rebinds_policy_on_retry_without_deadlock() {
+        let (_temp, workspace, repo, mut state, event) = fixture();
+        fs::write(workspace.join("a.txt"), "12345").unwrap();
+        fs::write(workspace.join("b.txt"), "12345").unwrap();
+        let restrictive = Policy {
+            max_file_bytes: 6,
+            size_cap_bytes: 8,
+            ..Policy::default()
+        };
+        let failed =
+            session_work(&repo, &workspace, &restrictive, &mut state, None, &event).unwrap();
+        assert!(failed.snapshots.is_empty());
+        assert_eq!(state.sessions.len(), 1);
+        assert!(state.sessions[0].workspace_snapshot.is_none());
+        assert!(state.sessions[0].last_error.is_some());
+        // Updating the policy to allow the workspace unblocks the same-id retry.
+        let retried = session_work(
+            &repo,
+            &workspace,
+            &Policy::default(),
+            &mut state,
+            None,
+            &event,
+        )
+        .unwrap();
+        assert_eq!(retried.snapshots.len(), 1);
+        assert!(state.sessions[0].capture_complete);
+        assert_eq!(state.sessions[0].policy, Policy::default());
+        assert!(state
+            .diagnostics
+            .iter()
+            .any(|d| d.reason == "session_policy_or_home_rebound"));
+        acknowledged(&repo, &mut state);
+        let pins = maintenance_pins(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(pins.contains(&retried.snapshots[0]));
     }
 
     #[test]

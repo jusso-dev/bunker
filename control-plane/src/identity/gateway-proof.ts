@@ -115,9 +115,8 @@ export async function verifyGatewayRequest(
   }
   // Consume in an independent committed transaction: rejected API requests cannot replay.
   await transaction(async (db) => {
-    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [proof.jti]);
     await db.query(
-      "DELETE FROM gateway_nonces WHERE expires_at < clock_timestamp()",
+      "DELETE FROM gateway_nonces WHERE id IN (SELECT id FROM gateway_nonces WHERE expires_at < clock_timestamp() ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)",
     );
     const used = await db.query(
       "INSERT INTO gateway_nonces(id,expires_at) SELECT $1,to_timestamp($2) WHERE to_timestamp($2)>clock_timestamp() ON CONFLICT DO NOTHING RETURNING id",
@@ -126,6 +125,10 @@ export async function verifyGatewayRequest(
     if (!used.rowCount)
       throw new ApiError(401, "Replayed gateway authentication");
   });
+  const method = request.method.toUpperCase();
+  if (body.length > 0 && (method === "GET" || method === "HEAD")) {
+    throw new ApiError(400, "GET/HEAD requests must not include a body");
+  }
   return {
     request: new Request(request.url, {
       method: request.method,

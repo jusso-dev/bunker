@@ -460,22 +460,13 @@ impl Repository {
                     1024 * 1024 * 1024 + 40,
                 )?;
                 let plain = crypto::open(&self.key, &bytes, id.as_bytes())?;
-                atomic_write(&dir, &change.path, &plain, true)?;
-                #[cfg(unix)]
-                {
-                    use cap_std::fs::PermissionsExt;
-                    dir.set_permissions(
-                        &change.path,
-                        cap_std::fs::Permissions::from_mode(
-                            if change.before_executable == Some(true) {
-                                0o700
-                            } else {
-                                0o600
-                            },
-                        ),
-                    )?;
-                    dir.open(&change.path)?.sync_all()?;
-                }
+                atomic_write_with_mode(
+                    &dir,
+                    &change.path,
+                    &plain,
+                    true,
+                    change.before_executable == Some(true),
+                )?;
             } else {
                 dir.remove_file(&change.path)?;
                 sync_parents(

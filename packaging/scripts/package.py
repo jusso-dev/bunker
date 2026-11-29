@@ -16,6 +16,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--target', required=True)
     parser.add_argument('--output', type=pathlib.Path, default=pathlib.Path('dist'))
+    parser.add_argument('--expected-version', help='Fail if workspace package version does not match this release version')
     args = parser.parse_args()
     allowed = {'x86_64-unknown-linux-gnu', 'aarch64-apple-darwin',
                'x86_64-apple-darwin', 'x86_64-pc-windows-msvc'}
@@ -24,6 +25,8 @@ def main():
     metadata = json.loads(subprocess.check_output([
         'cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', args.target]))
     package = next(p for p in metadata['packages'] if p['name'] == 'bunker' and p['id'] in metadata['workspace_members'])
+    if args.expected_version and package['version'] != args.expected_version:
+        parser.error(f"workspace version {package['version']} does not match expected version {args.expected_version}")
     binary_name = 'bunker.exe' if 'windows' in args.target else 'bunker'
     binary = pathlib.Path(metadata['target_directory']) / args.target / 'release' / binary_name
     if not binary.is_file():

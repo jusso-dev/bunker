@@ -18,6 +18,44 @@ $name = "bunker-$Version-x86_64-pc-windows-msvc.zip"
 if (!$ReleaseBase) { $ReleaseBase = "https://github.com/jusso-dev/bunker/releases/download/v$Version" }
 $temporary = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())
 [System.IO.Directory]::CreateDirectory($temporary) | Out-Null
+function Invoke-HttpsDownload {
+    param([string]$Uri, [string]$Destination)
+    if ([System.Enum]::IsDefined([Net.SecurityProtocolType], 'Tls12')) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
+    $current = $Uri
+    for ($hop = 0; $hop -lt 5; $hop++) {
+        if ($current -notmatch '^https://') {
+            throw 'Release download must use HTTPS'
+        }
+        try {
+            $response = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 60 -Uri $current -OutFile $Destination -PassThru -ErrorAction Stop
+            $status = [int]$response.StatusCode
+            if ($status -ge 300 -and $status -lt 400) {
+                $location = $response.Headers['Location']
+                if ($location -is [array]) { $location = $location[0] }
+                if (!$location) { throw 'Redirect response missing Location header' }
+                $current = [System.Uri]::new([System.Uri]$current, [string]$location).AbsoluteUri
+                if ($current -notmatch '^https://') { throw 'Release download redirected away from HTTPS' }
+                continue
+            }
+            return
+        } catch {
+            $resp = $_.Exception.Response
+            $status = if ($resp) { [int]$resp.StatusCode } else { 0 }
+            if ($status -ge 300 -and $status -lt 400) {
+                $location = if ($resp.Headers.Location) { $resp.Headers.Location.ToString() } else { $resp.Headers['Location'] }
+                if (!$location) { throw 'Redirect response missing Location header' }
+                $current = [System.Uri]::new([System.Uri]$current, [string]$location).AbsoluteUri
+                if ($current -notmatch '^https://') { throw 'Release download redirected away from HTTPS' }
+                continue
+            }
+            throw
+        }
+    }
+    throw 'Too many HTTPS redirects while downloading release'
+}
+
 try {
     foreach ($file in @($name, "$name.sha256")) {
         $destination = Join-Path $temporary $file
@@ -25,7 +63,7 @@ try {
             Copy-Item -LiteralPath (Join-Path $ReleaseBase $file) -Destination $destination
         } else {
             if ($ReleaseBase -notmatch '^https://') { throw 'ReleaseBase must use HTTPS or be a local fixture directory' }
-            Invoke-WebRequest -UseBasicParsing -Uri "$($ReleaseBase.TrimEnd('/'))/$file" -OutFile $destination
+            Invoke-HttpsDownload -Uri "$($ReleaseBase.TrimEnd('/'))/$file" -Destination $destination
         }
     }
     $archive = Join-Path $temporary $name

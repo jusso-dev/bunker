@@ -113,7 +113,7 @@ export async function deliver(
             if (bytes > RESPONSE_LIMIT)
               finish({
                 ok: false,
-                retryable: true,
+                retryable: status < 200 || status >= 300,
                 error: "response-too-large",
                 status,
               });
@@ -135,6 +135,10 @@ export async function deliver(
           response.on("error", () =>
             finish({ ok: false, retryable: true, error: "network" }),
           );
+          response.on("close", () => {
+            if (!response.complete)
+              finish({ ok: false, retryable: true, error: "network" });
+          });
         },
       );
       active.on("error", () =>

@@ -89,9 +89,14 @@ function sessionHash(r: Request) {
     ?.slice(15);
   return cookie ? digest(cookie) : null;
 }
-const clearCookie = {
-  "Set-Cookie": "bunker_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-};
+export function clearSessionCookieHeader() {
+  const secure = process.env.BUNKER_ORIGIN?.startsWith("https:")
+    ? "; Secure"
+    : "";
+  return {
+    "Set-Cookie": `bunker_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure}`,
+  };
+}
 async function human(
   db: PoolClient,
   r: Request,
@@ -280,30 +285,20 @@ export async function handle(request: Request): Promise<Response> {
       );
     return await transaction(async (db) => {
       if (parts.join("/") === "auth/logout" && method === "POST") {
-        const cookie = request.headers
-          .get("cookie")
-          ?.split(";")
-          .map((x) => x.trim())
-          .find((x) => x.startsWith("bunker_session="))
-          ?.slice(15);
+        const hash = sessionHash(request);
         // Logout is idempotent, including for expired or already revoked sessions.
-        if (cookie) {
+        if (hash) {
           const found = await db.query(
             "SELECT user_id FROM sessions WHERE token_hash=$1",
-            [digest(cookie)],
+            [hash],
           );
           if (found.rowCount)
             await db.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [
               found.rows[0].user_id,
             ]);
-          await db.query("DELETE FROM sessions WHERE token_hash=$1", [
-            digest(cookie),
-          ]);
+          await db.query("DELETE FROM sessions WHERE token_hash=$1", [hash]);
         }
-        return json({ ok: true }, 200, {
-          "Set-Cookie":
-            "bunker_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-        });
+        return json({ ok: true }, 200, clearSessionCookieHeader());
       }
       if (parts.join("/") === "auth/recovery" && method === "POST") {
         const data = await body(request, S.passwordRecovery);
@@ -335,7 +330,7 @@ export async function handle(request: Request): Promise<Response> {
           `human:${user}`,
           "password.recovered",
         );
-        return json({ ok: true }, 200, clearCookie);
+        return json({ ok: true }, 200, clearSessionCookieHeader());
       }
       if (parts.join("/") === "auth/password" && method === "POST") {
         const data = await body(request, S.passwordChange);
@@ -377,7 +372,7 @@ export async function handle(request: Request): Promise<Response> {
           `human:${user}`,
           "password.changed",
         );
-        return json({ ok: true }, 200, clearCookie);
+        return json({ ok: true }, 200, clearSessionCookieHeader());
       }
       if (parts.join("/") === "auth/sessions" && method === "GET") {
         const user = await human(db, request);
@@ -421,7 +416,7 @@ export async function handle(request: Request): Promise<Response> {
         return json(
           { ok: true },
           200,
-          removed.rows[0].current ? clearCookie : {},
+          removed.rows[0].current ? clearSessionCookieHeader() : {},
         );
       }
       if (parts.join("/") === "me" && method === "GET") {

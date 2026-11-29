@@ -19,7 +19,13 @@ export async function claimDelivery(): Promise<Job | undefined> {
   return transaction(async (db) => {
     // A crash on the final attempt must not leave a permanent delivering row.
     await db.query(
-      "UPDATE notification_outbox SET state='failed',last_error='lease-expired',lease_token=NULL,lease_until=NULL WHERE state='delivering' AND lease_until<=clock_timestamp() AND attempts>=$1",
+      `WITH expired AS (
+        SELECT id FROM notification_outbox
+        WHERE state='delivering' AND lease_until<=clock_timestamp() AND attempts>=$1
+        ORDER BY id FOR UPDATE SKIP LOCKED
+      ) UPDATE notification_outbox o
+        SET state='failed',last_error='lease-expired',lease_token=NULL,lease_until=NULL
+        FROM expired WHERE o.id=expired.id`,
       [MAX_ATTEMPTS],
     );
     const result = await db.query<Job>(
@@ -47,7 +53,7 @@ export async function finishDelivery(
       : "failed";
   await database().query(
     `UPDATE notification_outbox SET state=$1,last_error=$2,last_status=$3,
-      available_at=clock_timestamp()+make_interval(secs => $4),
+      available_at=CASE WHEN $1='retrying' THEN clock_timestamp()+make_interval(secs => $4) ELSE available_at END,
       delivered_at=CASE WHEN $1='delivered' THEN clock_timestamp() ELSE NULL END,
       lease_token=NULL,lease_until=NULL
       WHERE id=$5 AND tenant_id=$6 AND lease_token=$7 AND state='delivering'`,

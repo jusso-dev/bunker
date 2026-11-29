@@ -92,7 +92,8 @@ const defaults: Policy = {
 };
 const date = (value: string) => new Date(value).toLocaleString();
 export function Console() {
-  const [tenants, setTenants] = useState<Tenant[]>([]),
+  const [userId, setUserId] = useState(""),
+    [tenants, setTenants] = useState<Tenant[]>([]),
     [tenantId, setTenantId] = useState(""),
     [signedIn, setSignedIn] = useState(false),
     [loading, setLoading] = useState(true),
@@ -140,6 +141,7 @@ export function Console() {
   const clearSession = useCallback(() => {
     sessionGeneration.current += 1;
     setSignedIn(false);
+    setUserId("");
     setTenants([]);
     setTenantId("");
     setTransport("");
@@ -168,6 +170,9 @@ export function Console() {
     },
     [clearSession],
   );
+  const liveSelected = selected
+    ? (data.restores.find((r) => r.id === selected.id) ?? selected)
+    : null;
   const tenant = tenants.find((t) => t.id === tenantId),
     canEdit = ["admin", "operator"].includes(tenant?.role ?? ""),
     canApprove = ["admin", "approver"].includes(tenant?.role ?? "");
@@ -177,6 +182,7 @@ export function Console() {
       const { data: me, next } =
         await apiPage<components["schemas"]["meResponse"]>("me");
       if (generation !== sessionGeneration.current) return;
+      setUserId(me.userId);
       setTenants(me.tenants);
       setTenantCursor(next);
       setLocalPassword(me.localPassword);
@@ -200,6 +206,7 @@ export function Console() {
     void apiPage<components["schemas"]["meResponse"]>("me")
       .then(({ data: me, next }) => {
         if (!active || generation !== sessionGeneration.current) return;
+        setUserId(me.userId);
         setTenants(me.tenants);
         setTenantCursor(next);
         setLocalPassword(me.localPassword);
@@ -321,35 +328,35 @@ export function Console() {
     const isCurrent = () =>
       requestId === timelineRequestId.current &&
       generation === sessionGeneration.current;
-    // Memberships are paginated; follow every page before declaring the tenant
-    // inaccessible. The server still authorizes the snapshot read itself.
-    let known = available;
-    if (!known.some((t) => t.id === link.tenantId)) {
-      let cursor: string | null = null;
-      for (let page = 0; page < 100; page++) {
-        const result: {
-          data: components["schemas"]["meResponse"];
-          next: string | null;
-        } = await apiPage<components["schemas"]["meResponse"]>("me", cursor);
-        if (!isCurrent()) return;
-        known = mergeRows(known, result.data.tenants);
-        cursor = result.next;
-        if (!cursor || known.some((t) => t.id === link.tenantId)) break;
-      }
-      setTenants(known);
-      setTenantCursor(cursor);
-    }
-    if (!known.some((t) => t.id === link.tenantId)) {
-      setError("The linked snapshot belongs to a tenant you cannot access.");
-      return;
-    }
-    if (link.tenantId !== tenantId) {
-      switchTenant(link.tenantId);
-      generation = sessionGeneration.current;
-    }
-    setSection("Timeline");
-    setSelected(null);
     try {
+      // Memberships are paginated; follow every page before declaring the tenant
+      // inaccessible. The server still authorizes the snapshot read itself.
+      let known = available;
+      if (!known.some((t) => t.id === link.tenantId)) {
+        let cursor: string | null = null;
+        for (let page = 0; page < 100; page++) {
+          const result: {
+            data: components["schemas"]["meResponse"];
+            next: string | null;
+          } = await apiPage<components["schemas"]["meResponse"]>("me", cursor);
+          if (!isCurrent()) return;
+          known = mergeRows(known, result.data.tenants);
+          cursor = result.next;
+          if (!cursor || known.some((t) => t.id === link.tenantId)) break;
+        }
+        setTenants(known);
+        setTenantCursor(cursor);
+      }
+      if (!known.some((t) => t.id === link.tenantId)) {
+        setError("The linked snapshot belongs to a tenant you cannot access.");
+        return;
+      }
+      if (link.tenantId !== tenantId) {
+        switchTenant(link.tenantId);
+        generation = sessionGeneration.current;
+      }
+      setSection("Timeline");
+      setSelected(null);
       const rows = await api<Snapshot[]>(
         `tenants/${link.tenantId}/snapshots/${link.snapshotId}`,
       );
@@ -778,14 +785,17 @@ export function Console() {
                 </Button>
               </section>
             ))}
-            {selected && (
+            {liveSelected && (
               <section className="panel">
-                <h2>Review {selected.body.kind} restore</h2>
+                <h2>Review {liveSelected.body.kind} restore</h2>
                 <p>
-                  Snapshot <code>{selected.body.snapshotId}</code>
+                  Status: <strong>{liveSelected.status}</strong>
                 </p>
                 <p>
-                  Diff digest <code>{selected.body.diffDigest}</code>
+                  Snapshot <code>{liveSelected.body.snapshotId}</code>
+                </p>
+                <p>
+                  Diff digest <code>{liveSelected.body.diffDigest}</code>
                 </p>
                 <table>
                   <thead>
@@ -796,7 +806,7 @@ export function Console() {
                     </tr>
                   </thead>
                   <tbody>
-                    {selected.body.changes.map((c) => (
+                    {liveSelected.body.changes.map((c) => (
                       <tr key={c.fileId}>
                         <td>
                           <code>{c.fileId}</code>
@@ -835,12 +845,12 @@ export function Console() {
                       busy ||
                       !canApprove ||
                       !reviewed ||
-                      confirmedDigest !== selected.body.diffDigest ||
-                      selected.status !== "pending"
+                      confirmedDigest !== liveSelected.body.diffDigest ||
+                      liveSelected.status !== "pending"
                     }
                     onClick={() =>
                       void run(async () => {
-                        await mutate(`restores/${selected.id}/decision`, {
+                        await mutate(`restores/${liveSelected.id}/decision`, {
                           decision: "approve",
                           diffDigest: confirmedDigest,
                           reviewedLocalDiff: reviewed,
@@ -854,13 +864,13 @@ export function Console() {
                   <Button
                     variant="destructive"
                     disabled={
-                      busy || !canApprove || selected.status !== "pending"
+                      busy || !canApprove || liveSelected.status !== "pending"
                     }
                     onClick={() =>
                       void run(async () => {
-                        await mutate(`restores/${selected.id}/decision`, {
+                        await mutate(`restores/${liveSelected.id}/decision`, {
                           decision: "deny",
-                          diffDigest: selected.body.diffDigest,
+                          diffDigest: liveSelected.body.diffDigest,
                           reviewedLocalDiff: false,
                         });
                         setSelected(null);
@@ -887,7 +897,7 @@ export function Console() {
               never enter credentials here.
             </p>
             <PolicyEditor
-              key={`${tenantId}-${data.policies.map((p) => p.version).join("-")}`}
+              key={tenantId}
               policies={data.policies}
               hosts={data.hosts}
               disabled={!canEdit || busy}
@@ -1271,18 +1281,23 @@ export function Console() {
                               `tenants/${tenantId}/members/${member.id}/revoke`,
                               {},
                             );
-                            // Refresh /me after self-removal; never retain revoked tenant data.
-                            sessionGeneration.current += 1;
-                            setData(empty);
-                            setCursors({});
-                            pageCounts.current = {};
-                            setCompare([]);
-                            setSelected(null);
-                            setPinnedSnapshot(null);
-                            setEnrollmentToken("");
-                            setTenantId("");
-                            await loadMe();
-                            setNotice("Tenant access removed.");
+                            if (member.id === userId) {
+                              // Refresh /me after self-removal; never retain revoked tenant data.
+                              sessionGeneration.current += 1;
+                              setData(empty);
+                              setCursors({});
+                              pageCounts.current = {};
+                              setCompare([]);
+                              setSelected(null);
+                              setPinnedSnapshot(null);
+                              setEnrollmentToken("");
+                              setTenantId("");
+                              const remaining = await loadMe();
+                              if (remaining) setNotice("Tenant access removed.");
+                            } else {
+                              await refresh();
+                              setNotice("Tenant access removed.");
+                            }
                           })
                         }
                       >
@@ -1470,15 +1485,52 @@ function PolicyEditor({
   const [policy, setPolicy] = useState<Policy>(
     policies.find((p) => p.body.hostId === null)?.body ?? defaults,
   );
-  const set = <K extends keyof Policy>(key: K, value: Policy[K]) =>
+  const [dirty, setDirty] = useState(false);
+  const [syncedVersion, setSyncedVersion] = useState<number | null>(
+    policies.find((p) => p.body.hostId === null)?.version ?? null,
+  );
+  const serverPolicy = policies.find((p) => p.body.hostId === policy.hostId);
+  if (
+    !dirty &&
+    serverPolicy &&
+    serverPolicy.version !== syncedVersion
+  ) {
+    setPolicy(serverPolicy.body);
+    setSyncedVersion(serverPolicy.version);
+  }
+  const set = <K extends keyof Policy>(key: K, value: Policy[K]) => {
+    setDirty(true);
     setPolicy((p) => ({ ...p, [key]: value }));
-  const submit = (event: FormEvent) => {
+  };
+  const submit = async (event: FormEvent) => {
     event.preventDefault();
-    void save({
+    await save({
       ...policy,
       exclusions: policy.exclusions.filter((x) => x.length > 0),
     });
+    setDirty(false);
   };
+  const numericFields = [
+    ["intervalMinutes", "Backup interval (minutes)", 5, 10080],
+    ["retentionDays", "Retention (days)", 1, 3650],
+    ["sizeCapBytes", "Repository size cap (bytes)", 1, 1e12],
+    ["massDeleteThreshold", "Mass delete threshold", 1, 1e6],
+    [
+      "missedBackupMinutes",
+      "Missed backup threshold (minutes)",
+      10,
+      43200,
+    ],
+    [
+      "restoreTestIntervalHours",
+      "Restore test interval (hours)",
+      1,
+      8760,
+    ],
+  ] as const;
+  const hasInvalidNumber = numericFields.some(
+    ([key]) => !Number.isFinite(policy[key]),
+  );
   const protectionError =
     storageProtectionError(policy) ?? missedBackupError(policy);
   return (
@@ -1502,8 +1554,11 @@ function PolicyEditor({
               value={policy.hostId ?? ""}
               onChange={(e) => {
                 const hostId = e.target.value || null;
+                const matched = policies.find((p) => p.body.hostId === hostId);
+                setDirty(false);
+                setSyncedVersion(matched?.version ?? null);
                 setPolicy(
-                  policies.find((p) => p.body.hostId === hostId)?.body ?? {
+                  matched?.body ?? {
                     ...defaults,
                     hostId,
                   },
@@ -1527,26 +1582,7 @@ function PolicyEditor({
               onChange={(e) => set("name", e.target.value)}
             />
           </label>
-          {(
-            [
-              ["intervalMinutes", "Backup interval (minutes)", 5, 10080],
-              ["retentionDays", "Retention (days)", 1, 3650],
-              ["sizeCapBytes", "Repository size cap (bytes)", 1, 1e12],
-              ["massDeleteThreshold", "Mass delete threshold", 1, 1e6],
-              [
-                "missedBackupMinutes",
-                "Missed backup threshold (minutes)",
-                10,
-                43200,
-              ],
-              [
-                "restoreTestIntervalHours",
-                "Restore test interval (hours)",
-                1,
-                8760,
-              ],
-            ] as const
-          ).map(([key, label, min, max]) => (
+          {numericFields.map(([key, label, min, max]) => (
             <label key={key}>
               {label}
               <input
@@ -1554,7 +1590,7 @@ function PolicyEditor({
                 required
                 min={min}
                 max={max}
-                value={policy[key]}
+                value={Number.isFinite(policy[key]) ? policy[key] : ""}
                 onChange={(e) => set(key, e.target.valueAsNumber)}
               />
             </label>
@@ -1640,9 +1676,14 @@ function PolicyEditor({
         <p className="muted">
           These are requested policy requirements. Saving a policy does not
           validate storage capabilities or prove host enforcement. Alert
-          delivery: UI only.
+          delivery:{" "}
+          {policy.channels.includes("webhook")
+            ? "UI and operator-provisioned webhook."
+            : "UI only."}
         </p>
-        <Button disabled={!!protectionError}>Save policy</Button>
+        <Button disabled={!!protectionError || hasInvalidNumber}>
+          Save policy
+        </Button>
       </fieldset>
     </form>
   );

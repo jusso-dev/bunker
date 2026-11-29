@@ -166,6 +166,9 @@ pub fn safe_path(path: &str) -> Result<()> {
     Ok(())
 }
 fn read_bounded(dir: &Dir, path: &str, maximum: u64) -> Result<Vec<u8>> {
+    read_bounded_with_executable(dir, path, maximum).map(|(data, _)| data)
+}
+fn read_bounded_with_executable(dir: &Dir, path: &str, maximum: u64) -> Result<(Vec<u8>, bool)> {
     safe_path(path)?;
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
@@ -191,10 +194,19 @@ fn read_bounded(dir: &Dir, path: &str, maximum: u64) -> Result<Vec<u8>> {
             && data.len() as u64 == after.len(),
         "file changed while being read; retry snapshot"
     );
-    Ok(data)
+    Ok((data, metadata_is_executable(&after)))
 }
 pub(crate) fn atomic_write(dir: &Dir, path: &str, bytes: &[u8], replace: bool) -> Result<()> {
-    atomic_write_inner(dir, path, bytes, replace, true)
+    atomic_write_inner(dir, path, bytes, replace, true, false)
+}
+pub(crate) fn atomic_write_with_mode(
+    dir: &Dir,
+    path: &str,
+    bytes: &[u8],
+    replace: bool,
+    executable: bool,
+) -> Result<()> {
+    atomic_write_inner(dir, path, bytes, replace, true, executable)
 }
 fn atomic_write_inner(
     dir: &Dir,
@@ -202,6 +214,7 @@ fn atomic_write_inner(
     bytes: &[u8],
     replace: bool,
     sync_directory: bool,
+    executable: bool,
 ) -> Result<()> {
     safe_path(path)?;
     if !replace && dir.try_exists(path)? {
@@ -221,12 +234,21 @@ fn atomic_write_inner(
         .create_new(true)
         .follow(FollowSymlinks::No);
     #[cfg(unix)]
+    let mode = if executable { 0o700 } else { 0o600 };
+    #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(mode);
     }
+    #[cfg(not(unix))]
+    let _ = executable;
     let result = (|| -> Result<()> {
         let mut file = dir.open_with(&temp, &options)?;
+        #[cfg(unix)]
+        {
+            use cap_std::fs::PermissionsExt;
+            file.set_permissions(cap_std::fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         // Windows cannot rename or unlink this file while its handle is open.
@@ -303,6 +325,7 @@ impl Repository {
                 &self.dir,
                 &path,
                 &crypto::seal(&self.key, bytes, id.as_bytes())?,
+                false,
                 false,
                 false,
             )?;
@@ -650,13 +673,11 @@ impl Repository {
                     } else {
                         policy.max_file_bytes
                     };
-                    let original = Zeroizing::new(
-                        read_bounded(&source, &relative, cap).context("source_read_failed")?,
-                    );
+                    let (raw, executable) = read_bounded_with_executable(&source, &relative, cap)
+                        .context("source_read_failed")?;
+                    let original = Zeroizing::new(raw);
                     let content = sanitize(&relative, &original)
                         .map_err(|error| anyhow!("configuration_sanitization_failed: {error}"))?;
-                    let executable =
-                        executable(&source, &relative).context("source_metadata_failed")?;
                     Ok((content, executable))
                 })();
                 match result {
@@ -1140,21 +1161,13 @@ impl Repository {
                 )?;
                 let bytes = crypto::open(&self.key, &encrypted, transaction.as_bytes())?;
                 authorize()?;
-                atomic_write(&dir, &change.path, &bytes, change.before.is_some())?;
-                #[cfg(unix)]
-                {
-                    use cap_std::fs::PermissionsExt;
-                    authorize()?;
-                    dir.set_permissions(
-                        &change.path,
-                        cap_std::fs::Permissions::from_mode(if change.after_executable {
-                            0o700
-                        } else {
-                            0o600
-                        }),
-                    )?;
-                    dir.open(&change.path)?.sync_all()?;
-                }
+                atomic_write_with_mode(
+                    &dir,
+                    &change.path,
+                    &bytes,
+                    change.before.is_some(),
+                    change.after_executable,
+                )?;
                 journal["applied"]
                     .as_array_mut()
                     .unwrap()
@@ -1397,16 +1410,16 @@ fn sanitize(path: &str, input: &[u8]) -> Result<bunker_discovery::SanitizedConte
         })
     }
 }
-fn executable(dir: &Dir, path: &str) -> Result<bool> {
+fn metadata_is_executable(meta: &cap_std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use cap_std::fs::PermissionsExt;
-        Ok(dir.metadata(path)?.permissions().mode() & 0o111 != 0)
+        meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        let _ = (dir, path);
-        Ok(false)
+        let _ = meta;
+        false
     }
 }
 fn sync_parents(dir: &Dir, parent: &Path) -> Result<()> {
@@ -1517,7 +1530,7 @@ fn destination_state(dir: &Dir, path: &str) -> Result<Option<(String, u64, bool)
     Ok(Some((
         hasher.finalize().to_hex().to_string(),
         count,
-        executable(dir, path)?,
+        metadata_is_executable(&after),
     )))
 }
 
@@ -1587,5 +1600,49 @@ mod review_tests {
         assert!(fs::read_to_string(work.join(".mcp.json"))
             .unwrap()
             .contains("fixture-literal"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_publishes_executable_mode_atomically_without_post_write_authorization_gap() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let script = work.join("run.sh");
+        fs::write(&script, b"#!/bin/sh\necho v1\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = Repository::init(&root.path().join("repo"), "fixture-passphrase-only").unwrap();
+        let manifest = repo
+            .snapshot(&work, &Policy::default(), None, None, "test")
+            .unwrap();
+        assert!(manifest
+            .files
+            .iter()
+            .any(|f| f.path == "run.sh" && f.executable));
+        fs::write(&script, b"#!/bin/sh\necho v2\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
+        let plan = repo.plan(&manifest.id, &work, None).unwrap();
+        // Succeeds on initial check, post-staging check, and pre-write check (3 calls), then fails if called again.
+        let mut remaining = 3usize;
+        repo.restore_with_authorization(
+            &manifest.id,
+            &work,
+            None,
+            &plan.confirmation,
+            false,
+            || {
+                ensure!(remaining > 0, "unexpected extra authorization call");
+                remaining -= 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho v1\n");
+        assert_eq!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

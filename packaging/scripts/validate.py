@@ -20,7 +20,8 @@ def main():
             if not file.is_file() or '__pycache__' in file.parts:
                 continue
             suffix = file.suffix
-            if suffix in ('.yaml', '.yml') and '{{' not in file.read_text(encoding='utf-8'):
+            is_helm_template = 'helm' in file.parts and 'templates' in file.parts
+            if suffix in ('.yaml', '.yml') and not is_helm_template:
                 list(yaml.safe_load_all(file.read_text(encoding='utf-8')))
             elif suffix == '.json':
                 json.loads(file.read_text(encoding='utf-8'))
@@ -40,6 +41,13 @@ def main():
                     if not (file.parent / target).exists():
                         raise ValueError(f'{file.relative_to(ROOT)}: broken local link {target}')
             count += 1
+    if (ROOT / '.pnpmfile.cjs').exists():
+        dockerfile = (ROOT / 'deploy/Dockerfile.control-plane').read_text(encoding='utf-8')
+        dockerignore = (ROOT / 'deploy/Dockerfile.control-plane.dockerignore').read_text(encoding='utf-8')
+        if '.pnpmfile.cjs' not in dockerfile:
+            raise ValueError('deploy/Dockerfile.control-plane must copy .pnpmfile.cjs for frozen-lockfile installs')
+        if '!.pnpmfile.cjs' not in dockerignore.splitlines():
+            raise ValueError('deploy/Dockerfile.control-plane.dockerignore must include !.pnpmfile.cjs')
     print(f'Validated syntax and local document links in {count} files')
 
 

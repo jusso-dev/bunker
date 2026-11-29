@@ -272,6 +272,14 @@ test("missed backup threshold must exceed interval plus jitter", () => {
     missedBackupError({ intervalMinutes: 60, missedBackupMinutes: 90 }),
     null,
   );
+  assert.match(
+    missedBackupError({ intervalMinutes: Number.NaN, missedBackupMinutes: 90 })!,
+    /valid numbers/,
+  );
+  assert.doesNotMatch(
+    missedBackupError({ intervalMinutes: Number.NaN, missedBackupMinutes: 90 })!,
+    /NaN/,
+  );
 });
 
 test("consumer and R2 storage cannot request immutability or DR copies", () => {

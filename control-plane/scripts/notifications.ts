@@ -17,13 +17,22 @@ function stop() {
 }
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
+const once = process.argv.includes("--once");
+let connected = false;
 try {
   // Reject malformed operator config before starting. No network calls during validation.
   destinations();
   testTransport();
   do {
-    const worked = await runOnce();
-    if (process.argv.includes("--once")) break;
+    let worked = false;
+    try {
+      worked = await runOnce();
+      connected = true;
+    } catch (error) {
+      if (!connected || once || stopping) throw error;
+      console.error("Notification worker database error; retrying.");
+    }
+    if (once) break;
     if (!worked && !stopping) await setTimeout(1000);
   } while (!stopping);
 } catch {
@@ -33,6 +42,10 @@ try {
   );
   process.exitCode = 1;
 } finally {
-  await database().end();
+  try {
+    if (process.env.DATABASE_URL) await database().end();
+  } catch {
+    // Pool may not have initialized or may already be closed.
+  }
   if (shutdownDeadline) clearTimeout(shutdownDeadline);
 }

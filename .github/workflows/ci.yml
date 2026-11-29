@@ -134,13 +134,29 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.17.3
-      - run: helm lint deploy/helm/bunker && helm template bunker deploy/helm/bunker > "$RUNNER_TEMP/bunker-chart.yaml"
+      - run: |
+          helm lint deploy/helm/bunker
+          helm template bunker deploy/helm/bunker > "$RUNNER_TEMP/bunker-chart.yaml"
+          helm template bunker deploy/helm/bunker \
+            --set networkPolicy.enabled=true \
+            --set networkPolicy.databaseCIDR=172.31.0.0/16 \
+            --set notifications.enabled=true \
+            --set notifications.configSecret=bunker-notification-config \
+            --set notifications.signingSecret=bunker-notification-signing \
+            --set 'notifications.httpsCIDRs={198.51.100.1/32}' \
+            > "$RUNNER_TEMP/bunker-chart-notifications.yaml"
       - name: Validate Compose without contacting a Docker daemon
-        run: docker --context default compose --file deploy/compose.yml config --quiet
+        run: |
+          docker --context default compose --file deploy/compose.yml config --quiet
+          docker --context default compose --file deploy/compose.yml --file deploy/compose.notifications.yml config --quiet
         env:
           BUNKER_ORIGIN: https://console.example.test:8443
           BUNKER_HOST_ORIGIN: https://hosts.example.test:8444
           BUNKER_IDENTITY_SECRETS: /tmp/bunker-compose-validation/identity
+          BUNKER_NOTIFICATION_CONFIG_DIR: /tmp/bunker-compose-validation/notification-config
+          BUNKER_NOTIFICATION_SIGNING_DIR: /tmp/bunker-compose-validation/notification-signing
+          BUNKER_NOTIFICATION_DNS: 192.0.2.53
+          BUNKER_NOTIFICATION_NETWORK: bunker-notification-egress
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: documentation

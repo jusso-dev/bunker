@@ -668,6 +668,7 @@ fn tick_inner(
         state.created_at = now();
         persist(&state_path, state)?;
     }
+    let mut policy_changed = false;
     match Policy::load(policy_path) {
         Ok(policy) => {
             if state
@@ -675,9 +676,17 @@ fn tick_inner(
                 .as_ref()
                 .is_some_and(|p| p.interval_seconds != policy.interval_seconds)
             {
-                state.next_run = next_due(state.last_success, &policy);
+                state.next_run = if state.last_success == 0 {
+                    0
+                } else {
+                    next_due(state.last_success, &policy)
+                };
+                policy_changed = true;
             }
-            state.last_good_policy = Some(policy);
+            if state.last_good_policy.as_ref() != Some(&policy) {
+                state.last_good_policy = Some(policy);
+                policy_changed = true;
+            }
         }
         Err(_) if state.last_good_policy.is_some() => {
             crate::logging::warn(
@@ -719,6 +728,8 @@ fn tick_inner(
         if state.pending_setup.is_some() {
             let repo = Repository::open_with_key_source(repo_path, key_source)?;
             finish_setup_step(&repo, state, &policy, force)?;
+            persist(&state_path, state)?;
+        } else if policy_changed {
             persist(&state_path, state)?;
         }
         return Ok(());
@@ -1287,5 +1298,53 @@ mod schedule_tests {
             Some(AgentChange::McpConfig)
         );
         assert_eq!(agent_change("src/main.rs"), None);
+    }
+
+    #[test]
+    fn policy_reload_persists_before_next_due_early_return() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_path = temp.path().join("repo");
+        let work = temp.path().join("work");
+        let policy_path = temp.path().join("policy.toml");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("notes.txt"), "hello").unwrap();
+        fs::write(&policy_path, "interval_seconds = 3600\n").unwrap();
+        let key = KeySource::passphrase("scheduler-persist-fixture");
+        Repository::init_with_key_source(&repo_path, &key).unwrap();
+        let mut state = ScheduleState::default();
+        tick_with_key_source(
+            &repo_path,
+            &key,
+            &work,
+            Some(&policy_path),
+            &mut state,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            state.last_good_policy.as_ref().unwrap().interval_seconds,
+            3600
+        );
+        // Update policy while next_run is still in the future.
+        fs::write(
+            &policy_path,
+            "interval_seconds = 7200\nexclusions = [\"*.tmp\"]\n",
+        )
+        .unwrap();
+        tick_with_key_source(
+            &repo_path,
+            &key,
+            &work,
+            Some(&policy_path),
+            &mut state,
+            false,
+        )
+        .unwrap();
+        // Reload from disk and verify the updated last_good_policy and next_run survived.
+        let reloaded = load_schedule_with_key_source(&repo_path, &key).unwrap();
+        let persisted_policy = reloaded.last_good_policy.expect("persisted policy");
+        assert_eq!(persisted_policy.interval_seconds, 7200);
+        assert_eq!(persisted_policy.exclusions, vec!["*.tmp".to_string()]);
+        assert_eq!(reloaded.next_run, state.next_run);
     }
 }

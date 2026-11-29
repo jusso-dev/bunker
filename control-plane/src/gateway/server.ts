@@ -34,6 +34,7 @@ export function createGateway(options: GatewayOptions) {
     throw new Error(
       "Invalid gateway configuration: HTTPS origin and private loopback upstream required",
     );
+  const HSTS = "max-age=31536000; includeSubDomains";
   // Separate public and host listeners avoid disabling TLS verification.
   // Host listener requires a trusted certificate and proof of private-key possession.
   const server = https.createServer(
@@ -47,13 +48,24 @@ export function createGateway(options: GatewayOptions) {
       maxHeaderSize: 16384,
     },
     async (req, res) => {
-      const fail = (status: number, error: string) => {
-        if (!res.headersSent)
-          res.writeHead(status, {
-            "content-type": "application/json",
-            "cache-control": "no-store",
-          });
-        res.end(JSON.stringify({ error }));
+      const fail = (
+        status: number,
+        error: string,
+        closeConnection = false,
+      ) => {
+        if (res.headersSent) {
+          res.destroy();
+          return;
+        }
+        res.writeHead(status, {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "strict-transport-security": HSTS,
+          ...(closeConnection ? { connection: "close" } : {}),
+        });
+        res.end(JSON.stringify({ error }), () => {
+          if (closeConnection) req.destroy();
+        });
       };
       try {
         const socket = req.socket as TLSSocket;
@@ -107,23 +119,35 @@ export function createGateway(options: GatewayOptions) {
         }
         const chunks: Buffer[] = [];
         let size = 0;
-        const deadline = setTimeout(() => req.destroy(), 10000);
+        let timedOut = false;
+        const deadline = setTimeout(() => {
+          timedOut = true;
+          fail(408, "Request body timed out", true);
+        }, 10000);
         try {
           for await (const chunk of req) {
             size += chunk.length;
-            if (size > 256000) return fail(413, "Metadata request too large");
+            if (size > 256000)
+              return fail(413, "Metadata request too large", true);
             chunks.push(chunk);
           }
+        } catch {
+          if (timedOut) return;
+          return fail(400, "Invalid gateway request", true);
         } finally {
           clearTimeout(deadline);
         }
+        if (timedOut) return;
         const body = Buffer.concat(chunks);
+        const method = (req.method || "GET").toUpperCase();
+        if ((method === "GET" || method === "HEAD") && body.length > 0)
+          return fail(400, "GET/HEAD requests must not include a body");
         const target = new URL(req.url, origin);
         if (target.origin !== origin.origin) return fail(400, "Invalid target");
         headers.set(
           proofHeader,
           await signGatewayRequest(
-            req.method || "GET",
+            method,
             target.pathname + target.search,
             headers,
             body,
@@ -139,12 +163,16 @@ export function createGateway(options: GatewayOptions) {
             hostname: upstream.hostname.replace(/^\[|\]$/g, ""),
             port: upstream.port || 80,
             path: target.pathname + target.search,
-            method: req.method,
+            method,
             headers: Object.fromEntries(headers),
             timeout: 15000,
           },
           (response) => {
-            res.writeHead(response.statusCode || 502, response.headers);
+            res.writeHead(response.statusCode || 502, {
+              ...response.headers,
+              "strict-transport-security": HSTS,
+            });
+            response.on("error", () => res.destroy());
             response.pipe(res);
           },
         );

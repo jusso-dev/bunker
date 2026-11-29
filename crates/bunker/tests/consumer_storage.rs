@@ -1184,3 +1184,52 @@ fn proof_count_and_revision_kind_are_bounded_and_validated() {
     evidence.objects.get_mut(&path()).unwrap().bytes = MAX_OBJECT + 1;
     assert!(evidence.to_vec().is_err());
 }
+
+#[test]
+fn unchanged_consumer_objects_skip_redundant_persist_unless_dirty() {
+    run(async {
+        let h = harness(false, Some(&saved(false)), false);
+        h.wire.add(vec![token(None)]);
+        h.wire.add(reads(false));
+        h.backend
+            .create_verified(&path(), BYTES.to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            h.evidence.values.lock().unwrap().len(),
+            0,
+            "already-persisted evidence should not be rewritten on unchanged verification"
+        );
+        // If persistence fails after uploading a new object, a retry for that same object must persist it.
+        let h2 = harness(false, None, false);
+        h2.evidence.fail.store(true, Ordering::SeqCst);
+        h2.wire.add(publication(false));
+        assert!(h2
+            .backend
+            .create_verified(&path(), BYTES.to_vec())
+            .await
+            .is_err());
+        assert_eq!(h2.evidence.values.lock().unwrap().len(), 0);
+        h2.evidence.fail.store(false, Ordering::SeqCst);
+        h2.wire.add(reads(false));
+        h2.backend
+            .create_verified(&path(), BYTES.to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            h2.evidence.values.lock().unwrap().len(),
+            1,
+            "dirty evidence from failed persist must be written on retry"
+        );
+        h2.wire.add(reads(false));
+        h2.backend
+            .create_verified(&path(), BYTES.to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            h2.evidence.values.lock().unwrap().len(),
+            1,
+            "subsequent unchanged verification must skip redundant persist"
+        );
+    });
+}

@@ -94,6 +94,7 @@ pub fn serve_with_requester(
                     "{}",
                     json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})
                 )?;
+                output.flush()?;
                 continue;
             }
         };
@@ -143,4 +144,52 @@ pub fn serve_with_requester(
         output.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct FlushTrackingWriter {
+        flushed: Arc<Mutex<Vec<u8>>>,
+        buffered: Vec<u8>,
+    }
+
+    impl Write for FlushTrackingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.buffered.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed
+                .lock()
+                .unwrap()
+                .extend_from_slice(&self.buffered);
+            self.buffered.clear();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parse_error_flushes_buffered_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let writer = FlushTrackingWriter::default();
+        let flushed = writer.flushed.clone();
+        serve_with_key_source(
+            temp.path(),
+            &KeySource::passphrase("unused"),
+            temp.path(),
+            &b"{invalid-json\n"[..],
+            writer,
+        )
+        .unwrap();
+        let text = String::from_utf8(flushed.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("-32700") && text.contains("Parse error"),
+            "expected flushed -32700 parse error, got: {text:?}"
+        );
+    }
 }
