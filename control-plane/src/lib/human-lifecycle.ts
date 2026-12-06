@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import { ApiError, digest, passwordHash, token } from "./security";
+import { ApiError, digest, passwordHashAsync, token } from "./security";
 
 export const hasLocalPassword = (hash: unknown): hash is string =>
   typeof hash === "string" && /^[a-f0-9]{32}:[a-f0-9]{128}$/.test(hash);
@@ -23,10 +23,12 @@ export async function replacePassword(
   password: string,
   actor: string,
   action: string,
+  precomputedHash?: string,
 ) {
+  const hash = precomputedHash ?? (await passwordHashAsync(password));
   const changed = await db.query(
     "UPDATE users SET password_hash=$2 WHERE id=$1 RETURNING email",
-    [user, passwordHash(password)],
+    [user, hash],
   );
   await db.query("DELETE FROM login_attempts WHERE identity_hash=$1", [
     digest(changed.rows[0].email),

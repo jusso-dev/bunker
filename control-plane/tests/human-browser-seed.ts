@@ -15,6 +15,7 @@ for (const file of [
   "002_identity.sql",
   "003_notifications.sql",
   "004_human_lifecycle.sql",
+  "005_production_indexes.sql",
 ])
   await database().query(
     await readFile(new URL(`../migrations/${file}`, import.meta.url), "utf8"),

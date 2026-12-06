@@ -481,8 +481,7 @@ pub fn run_session<T>(
                     Ok(None) => (),
                 }
                 if cancel.load(Ordering::SeqCst) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child);
                     break ProcessEnd::Cancelled;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -493,4 +492,24 @@ pub fn run_session<T>(
         process,
         snapshot: snapshot(),
     })
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // Give the wrapped agent a brief graceful shutdown window on SIGTERM before SIGKILL.
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }

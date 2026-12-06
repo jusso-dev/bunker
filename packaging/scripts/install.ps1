@@ -19,41 +19,61 @@ if (!$ReleaseBase) { $ReleaseBase = "https://github.com/jusso-dev/bunker/release
 $temporary = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())
 [System.IO.Directory]::CreateDirectory($temporary) | Out-Null
 function Invoke-HttpsDownload {
-    param([string]$Uri, [string]$Destination)
+    param([string]$Uri, [string]$Destination, [long]$MaxBytes = 268435456)
     if ([System.Enum]::IsDefined([Net.SecurityProtocolType], 'Tls12')) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     }
-    $current = $Uri
-    for ($hop = 0; $hop -lt 5; $hop++) {
-        if ($current -notmatch '^https://') {
-            throw 'Release download must use HTTPS'
-        }
-        try {
-            $response = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 60 -Uri $current -OutFile $Destination -PassThru -ErrorAction Stop
-            $status = [int]$response.StatusCode
-            if ($status -ge 300 -and $status -lt 400) {
-                $location = $response.Headers['Location']
-                if ($location -is [array]) { $location = $location[0] }
-                if (!$location) { throw 'Redirect response missing Location header' }
-                $current = [System.Uri]::new([System.Uri]$current, [string]$location).AbsoluteUri
-                if ($current -notmatch '^https://') { throw 'Release download redirected away from HTTPS' }
-                continue
+    Add-Type -AssemblyName System.Net.Http
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(60)
+    try {
+        $current = $Uri
+        for ($hop = 0; $hop -lt 5; $hop++) {
+            if ($current -notmatch '^https://') {
+                throw 'Release download must use HTTPS'
             }
-            return
-        } catch {
-            $resp = $_.Exception.Response
-            $status = if ($resp) { [int]$resp.StatusCode } else { 0 }
-            if ($status -ge 300 -and $status -lt 400) {
-                $location = if ($resp.Headers.Location) { $resp.Headers.Location.ToString() } else { $resp.Headers['Location'] }
-                if (!$location) { throw 'Redirect response missing Location header' }
-                $current = [System.Uri]::new([System.Uri]$current, [string]$location).AbsoluteUri
-                if ($current -notmatch '^https://') { throw 'Release download redirected away from HTTPS' }
-                continue
+            $response = $client.GetAsync($current, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            try {
+                $status = [int]$response.StatusCode
+                if ($status -ge 300 -and $status -lt 400) {
+                    $location = $response.Headers.Location
+                    if (!$location) { throw 'Redirect response missing Location header' }
+                    $current = [System.Uri]::new([System.Uri]$current, $location.ToString()).AbsoluteUri
+                    if ($current -notmatch '^https://') { throw 'Release download redirected away from HTTPS' }
+                    continue
+                }
+                if (!$response.IsSuccessStatusCode) {
+                    throw "Release download failed with HTTP $status"
+                }
+                if ($response.Content.Headers.ContentLength -and $response.Content.Headers.ContentLength -gt $MaxBytes) {
+                    throw 'Release download exceeds size limit'
+                }
+                $inputStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                $outputStream = [System.IO.File]::Create($Destination)
+                try {
+                    $buffer = New-Object byte[] 65536
+                    [long]$total = 0
+                    while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                        $total += $read
+                        if ($total -gt $MaxBytes) { throw 'Release download exceeds size limit' }
+                        $outputStream.Write($buffer, 0, $read)
+                    }
+                } finally {
+                    $inputStream.Dispose()
+                    $outputStream.Dispose()
+                }
+                return
+            } finally {
+                $response.Dispose()
             }
-            throw
         }
+        throw 'Too many HTTPS redirects while downloading release'
+    } finally {
+        $client.Dispose()
+        $handler.Dispose()
     }
-    throw 'Too many HTTPS redirects while downloading release'
 }
 
 try {
@@ -97,7 +117,15 @@ try {
         $script = Join-Path $temporary 'install.py'
         $inputStream = $entries[0].Open()
         $outputStream = [System.IO.File]::Create($script)
-        try { $inputStream.CopyTo($outputStream) }
+        try {
+            $buffer = New-Object byte[] 8192
+            $total = 0
+            while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $total += $read
+                if ($total -gt 65536) { throw 'Extracted install.py exceeds size limit' }
+                $outputStream.Write($buffer, 0, $read)
+            }
+        }
         finally { $inputStream.Dispose(); $outputStream.Dispose() }
     } finally { $zip.Dispose() }
     & $Python $script --archive $archive --sha256 $digest --prefix $Prefix

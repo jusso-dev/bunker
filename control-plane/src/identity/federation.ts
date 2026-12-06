@@ -59,18 +59,34 @@ const strictFetch: typeof fetch = (input, init) =>
     redirect: "error",
     signal: AbortSignal.timeout(10000),
   });
-async function metadata(p: Provider): Promise<oauth.AuthorizationServer> {
-  if (p.kind === "github")
-    return {
-      issuer: p.issuer,
-      authorization_endpoint: "https://github.com/login/oauth/authorize",
-      token_endpoint: "https://github.com/login/oauth/access_token",
-    };
+const DISCOVERY_TTL_MS = 5 * 60 * 1000;
+const DISCOVERY_CACHE_MAX = 64;
+const discoveryCache = new Map<
+  string,
+  { expiresAt: number; server: oauth.AuthorizationServer }
+>();
+const discoveryInflight = new Map<string, Promise<oauth.AuthorizationServer>>();
+
+function discoveryCacheTtlMs(headers: Headers): number {
+  const cc = headers.get("cache-control");
+  if (!cc || /\b(no-store|no-cache)\b/i.test(cc)) return 0;
+  const match = /\bmax-age=(\d+)\b/i.exec(cc);
+  if (!match) return 0;
+  const seconds = Number(match[1]);
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+  return Math.min(seconds * 1000, DISCOVERY_TTL_MS);
+}
+
+async function fetchDiscovery(
+  p: Provider,
+): Promise<{ server: oauth.AuthorizationServer; ttlMs: number }> {
+  const response = await oauth.discoveryRequest(new URL(p.issuer), {
+    [oauth.customFetch]: strictFetch,
+  });
+  const ttlMs = discoveryCacheTtlMs(response.headers);
   const as = await oauth.processDiscoveryResponse(
     new URL(p.issuer),
-    await oauth.discoveryRequest(new URL(p.issuer), {
-      [oauth.customFetch]: strictFetch,
-    }),
+    response,
   );
   for (const endpoint of [
     as.authorization_endpoint,
@@ -90,7 +106,37 @@ async function metadata(p: Provider): Promise<oauth.AuthorizationServer> {
       !as.code_challenge_methods_supported.includes("S256"))
   )
     throw new ApiError(503, "Provider must support PKCE S256");
-  return as;
+  return { server: as, ttlMs };
+}
+
+async function metadata(p: Provider): Promise<oauth.AuthorizationServer> {
+  if (p.kind === "github")
+    return {
+      issuer: p.issuer,
+      authorization_endpoint: "https://github.com/login/oauth/authorize",
+      token_endpoint: "https://github.com/login/oauth/access_token",
+    };
+  const cached = discoveryCache.get(p.issuer);
+  if (cached && cached.expiresAt > Date.now()) return cached.server;
+  let pending = discoveryInflight.get(p.issuer);
+  if (!pending) {
+    pending = fetchDiscovery(p)
+      .then(({ server, ttlMs }) => {
+        if (ttlMs > 0) {
+          if (discoveryCache.size >= DISCOVERY_CACHE_MAX) discoveryCache.clear();
+          discoveryCache.set(p.issuer, {
+            expiresAt: Date.now() + ttlMs,
+            server,
+          });
+        }
+        return server;
+      })
+      .finally(() => {
+        discoveryInflight.delete(p.issuer);
+      });
+    discoveryInflight.set(p.issuer, pending);
+  }
+  return await pending;
 }
 function flowCookie(value: string, maxAge: number) {
   return `bunker_login=${value}; HttpOnly; Secure; SameSite=Lax; Path=/api/auth; Max-Age=${maxAge}`;
@@ -103,7 +149,7 @@ export async function startFederated(id: string) {
     verifier = oauth.generateRandomCodeVerifier(),
     browser = token();
   const url = new URL(as.authorization_endpoint!);
-  url.search = new URLSearchParams({
+  const params: Record<string, string> = {
     client_id: p.clientId,
     redirect_uri: p.redirectUri,
     response_type: "code",
@@ -112,10 +158,11 @@ export async function startFederated(id: string) {
     code_challenge: await oauth.calculatePKCECodeChallenge(verifier),
     code_challenge_method: "S256",
     ...(p.kind === "oidc" ? { nonce } : {}),
-  }).toString();
+  };
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
   await transaction(async (db) => {
     await db.query(
-      "DELETE FROM login_flows WHERE expires_at<clock_timestamp()",
+      "DELETE FROM login_flows WHERE state_hash IN (SELECT state_hash FROM login_flows WHERE expires_at<clock_timestamp() ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)",
     );
     await db.query(
       "INSERT INTO login_flows VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval '5 minutes')",

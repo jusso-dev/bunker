@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 const GRACE: u64 = 24 * 60 * 60;
 const PLAN_TTL: u64 = 15 * 60;
-const MAX_ENTRIES: usize = 200_000;
-const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_ENTRIES: usize = 1_000_000;
+const MAX_SCAN_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const JOURNAL: &str = "maintenance-journal";
 const JOURNAL_CONTEXT: &[u8] = b"bunker-local-maintenance-v1";
 
@@ -54,15 +54,25 @@ struct Object {
     digest: String,
 }
 
+struct ManifestSummary {
+    id: String,
+    created_at: u64,
+    agent: Option<String>,
+    session: Option<String>,
+    setup: Option<SetupScope>,
+    chunks: Vec<String>,
+}
+
 struct Inventory {
     dirs: BTreeMap<String, Dir>,
     objects: BTreeMap<String, Object>,
     directories: BTreeSet<String>,
-    manifests: Vec<Manifest>,
+    manifests: Vec<ManifestSummary>,
     requests: Vec<(String, serde_json::Value)>,
     journals: Vec<serde_json::Value>,
     schedule_pins: BTreeSet<String>,
     interrupted: bool,
+    interrupted_snapshots: BTreeSet<String>,
     scanned_bytes: u64,
     metadata_bytes: u64,
 }
@@ -122,7 +132,7 @@ impl Inventory {
             .context("inventory size overflow")?;
         ensure!(
             self.scanned_bytes <= MAX_SCAN_BYTES,
-            "maintenance scan exceeds 64 GiB safety limit"
+            "maintenance scan exceeds 1 TiB safety limit"
         );
         let mut hash = blake3::Hasher::new();
         let mut buffer = [0u8; 64 * 1024];
@@ -161,6 +171,63 @@ impl Inventory {
         Ok(())
     }
 
+    fn record_and_read(
+        &mut self,
+        dir: &Dir,
+        name: &str,
+        path: &str,
+        maximum: u64,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            self.objects.len() < MAX_ENTRIES,
+            "maintenance inventory entry limit exceeded"
+        );
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut file = dir.open_with(name, &options)?;
+        let before = file.metadata()?;
+        ensure!(
+            before.is_file() && before.len() <= maximum,
+            "invalid maintenance object: {path}"
+        );
+        self.scanned_bytes = self
+            .scanned_bytes
+            .checked_add(before.len())
+            .context("inventory size overflow")?;
+        ensure!(
+            self.scanned_bytes <= MAX_SCAN_BYTES,
+            "maintenance scan exceeds 1 TiB safety limit"
+        );
+        let mut bytes = Vec::with_capacity(before.len() as usize);
+        let mut limited = std::io::Read::by_ref(&mut file).take(maximum + 1);
+        limited.read_to_end(&mut bytes)?;
+        let after = file.metadata()?;
+        ensure!(
+            bytes.len() as u64 == before.len()
+                && before.len() == after.len()
+                && before.modified()? == after.modified()?,
+            "maintenance object changed while reading"
+        );
+        self.objects.insert(
+            path.into(),
+            Object {
+                size: bytes.len() as u64,
+                modified_ns: after
+                    .modified()?
+                    .into_std()
+                    .duration_since(UNIX_EPOCH)?
+                    .as_nanos(),
+                digest: blake3::hash(&bytes).to_hex().to_string(),
+            },
+        );
+        Ok(bytes)
+    }
+
     fn metadata(&mut self, dir: &Dir, name: &str, path: &str, maximum: u64) -> Result<Vec<u8>> {
         let bytes = read_bounded(dir, name, maximum)?;
         self.metadata_bytes += bytes.len() as u64;
@@ -195,6 +262,7 @@ impl Repository {
             journals: vec![],
             schedule_pins: BTreeSet::new(),
             interrupted: false,
+            interrupted_snapshots: BTreeSet::new(),
             scanned_bytes: 0,
             metadata_bytes: 0,
         };
@@ -255,24 +323,30 @@ impl Repository {
                     "requests" => 1024 * 1024 + 40,
                     _ => MAX_MANIFEST,
                 };
-                inv.record(&dir, &name, &path, max)?;
                 if is_temp {
+                    inv.record(&dir, &name, &path, max)?;
                     continue;
                 }
                 match category {
                     "snapshots" => {
-                        ensure!(
-                            inv.manifests.len() < 10_000,
-                            "snapshot inventory limit exceeded"
-                        );
-                        let bytes = inv.metadata(&dir, &name, &path, MAX_MANIFEST)?;
-                        inv.manifests.push(self.decode_manifest(&name, &bytes)?);
+                        let bytes = inv.record_and_read(&dir, &name, &path, MAX_MANIFEST)?;
+                        let manifest = self.decode_manifest(&name, &bytes)?;
+                        let chunks = self.snapshot_chunks(&manifest)?;
+                        inv.manifests.push(ManifestSummary {
+                            id: manifest.id,
+                            created_at: manifest.created_at,
+                            agent: manifest.agent,
+                            session: manifest.session,
+                            setup: manifest.setup,
+                            chunks,
+                        });
                     }
                     "requests" => {
                         ensure!(
                             inv.requests.len() < 1024,
                             "request inventory limit exceeded"
                         );
+                        inv.record(&dir, &name, &path, max)?;
                         let bytes = inv.metadata(&dir, &name, &path, max)?;
                         let value = serde_json::from_slice(&crypto::open(
                             &self.key,
@@ -282,11 +356,7 @@ impl Repository {
                         inv.requests.push((name, value));
                     }
                     _ => {
-                        let bytes = read_bounded(&dir, &name, max)?;
-                        ensure!(
-                            inv.objects[&path].digest == blake3::hash(&bytes).to_hex().as_str(),
-                            "chunk changed during inventory"
-                        );
+                        let bytes = inv.record_and_read(&dir, &name, &path, max)?;
                         self.decode_chunk(&name, &bytes)?;
                     }
                 }
@@ -328,7 +398,12 @@ impl Repository {
                     inv.record(&dir, &name, &path, 1024 * 1024 * 1024 + 40)?;
                     if name == "journal" || name == "git-journal" {
                         let bytes = inv.metadata(&dir, &name, &path, MAX_MANIFEST + 40)?;
-                        let plain = crypto::open(&self.key, &bytes, id.as_bytes())?;
+                        let aad = if name == "journal" {
+                            tx_aad_journal(&id)
+                        } else {
+                            tx_aad_git_journal(&id)
+                        };
+                        let plain = self.open_tx_object(&aad, Some(&id), &bytes)?;
                         if name == "journal" {
                             let value: serde_json::Value = serde_json::from_slice(&plain)?;
                             ensure!(value["id"] == id, "restore journal identity mismatch");
@@ -355,6 +430,7 @@ impl Repository {
                     "invalid maintenance journal plan"
                 );
                 inv.interrupted = true;
+                inv.interrupted_snapshots.extend(journal.plan.snapshots);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -433,7 +509,7 @@ impl Repository {
         // groups are indivisible: retaining one root must retain its siblings.
         let mut latest_workspace = BTreeMap::new();
         let mut latest_setup = BTreeMap::new();
-        let mut setup_groups: BTreeMap<&str, Vec<&Manifest>> = BTreeMap::new();
+        let mut setup_groups: BTreeMap<&str, Vec<&ManifestSummary>> = BTreeMap::new();
         for manifest in &inv.manifests {
             if let Some(scope) = &manifest.setup {
                 setup_groups
@@ -461,10 +537,16 @@ impl Repository {
                 );
             }
             // An interrupted publication is evidence, not a complete replacement
-            // for the preceding capture. Preserve it for explicit future cleanup.
-            if members.len() != first.scope_count as usize {
+            // for the preceding capture. Preserve it for explicit future cleanup,
+            // unless it is an interrupted deletion from a verified maintenance journal.
+            let interrupted_deletion = inv.interrupted
+                && members.len() < first.scope_count as usize
+                && members
+                    .iter()
+                    .all(|m| inv.interrupted_snapshots.contains(&m.id));
+            if members.len() != first.scope_count as usize && !interrupted_deletion {
                 protected.extend(members.iter().map(|m| m.id.clone()));
-            } else {
+            } else if members.len() == first.scope_count as usize {
                 for manifest in members {
                     let scope = manifest.setup.as_ref().unwrap();
                     let mut agents = scope.agents.clone();
@@ -493,8 +575,7 @@ impl Repository {
                 manifest.created_at <= as_of,
                 "snapshot timestamp is in the future; maintenance refused"
             );
-            let chunks = self.snapshot_chunks(manifest)?;
-            for chunk in &chunks {
+            for chunk in &manifest.chunks {
                 ensure!(
                     inv.objects.contains_key(&format!("chunks/{chunk}")),
                     "manifest references missing chunk; maintenance refused"
@@ -503,7 +584,7 @@ impl Repository {
             }
             if manifest.created_at >= cutoff || protected.contains(&manifest.id) {
                 retained.push(manifest.id.clone());
-                reachable.extend(chunks);
+                reachable.extend(manifest.chunks.iter().cloned());
             } else {
                 snapshots.push(manifest.id.clone());
             }

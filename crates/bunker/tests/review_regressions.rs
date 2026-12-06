@@ -847,3 +847,176 @@ fn vcs_directories_remain_pruned_when_default_includes_are_configured() {
         manifest.skipped
     );
 }
+
+#[test]
+fn restore_transaction_rejects_swapped_staged_objects() {
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, work) = setup(temp.path());
+    fs::write(work.join("alpha.txt"), "alpha-v1").unwrap();
+    fs::write(work.join("beta.txt"), "beta-v1").unwrap();
+    let snap = repo
+        .snapshot(&work, &Policy::default(), None, None, "test")
+        .unwrap();
+    fs::write(work.join("alpha.txt"), "alpha-v2").unwrap();
+    fs::write(work.join("beta.txt"), "beta-v2").unwrap();
+    let plan = repo.plan(&snap.id, &work, None).unwrap();
+    let repo_root = repo.root().to_path_buf();
+    let mut swapped = false;
+    let err = repo
+        .restore_with_authorization(&snap.id, &work, None, &plan.confirmation, false, || {
+            let tx_root = repo_root.join("transactions");
+            if !swapped && tx_root.exists() {
+                // Swap 0.after with 1.after inside transactions/<id>/ after staging completes.
+                if let Some(tx_dir) = fs::read_dir(&tx_root)
+                    .unwrap()
+                    .next()
+                    .map(|e| e.unwrap().path())
+                {
+                    if tx_dir.join("0.after").exists() && tx_dir.join("1.after").exists() {
+                        swapped = true;
+                        let a = fs::read(tx_dir.join("0.after")).unwrap();
+                        let b = fs::read(tx_dir.join("1.after")).unwrap();
+                        fs::write(tx_dir.join("0.after"), b).unwrap();
+                        fs::write(tx_dir.join("1.after"), a).unwrap();
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(swapped, "expected test hook to swap staged payloads");
+    assert!(
+        err.to_string().contains("interrupted"),
+        "expected swapped staged file to abort restore: {err:#}"
+    );
+    // Neither file should have received the wrong file's contents.
+    assert_eq!(
+        fs::read_to_string(work.join("alpha.txt")).unwrap(),
+        "alpha-v2"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("beta.txt")).unwrap(),
+        "beta-v2"
+    );
+}
+
+#[test]
+fn prune_requests_prunes_expired_host_requests_and_intents() {
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, _work) = setup(temp.path());
+    let expired_saved = repo
+        .save_request(&serde_json::json!({
+            "frozen": {"version": 1},
+            "server_request": "00000000-0000-4000-8000-000000000001",
+            "diff_digest": "a".repeat(64),
+            "expires_at": "2000-01-01T00:00:00Z"
+        }))
+        .unwrap();
+    let expired_intent = repo
+        .save_request(&serde_json::json!({
+            "bridge_intent": {"version": 1},
+            "diff_digest": "b".repeat(64),
+            "expires_at": "2000-01-01T00:00:00Z"
+        }))
+        .unwrap();
+    let live_saved = repo
+        .save_request(&serde_json::json!({
+            "frozen": {"version": 1},
+            "server_request": "00000000-0000-4000-8000-000000000002",
+            "diff_digest": "c".repeat(64),
+            "expires_at": "2099-01-01T00:00:00Z"
+        }))
+        .unwrap();
+    assert_eq!(repo.prune_requests(1024).unwrap(), 2);
+    assert!(repo.request(&expired_saved).is_err());
+    assert!(repo.request(&expired_intent).is_err());
+    assert!(repo.request(&live_saved).is_ok());
+}
+
+#[test]
+fn mcp_rejects_non_string_file_argument_instead_of_widening_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, work) = setup(temp.path());
+    fs::write(work.join("a.txt"), "hello").unwrap();
+    let snap = repo
+        .snapshot(&work, &Policy::default(), None, None, "test")
+        .unwrap();
+    for bad in [
+        serde_json::json!(["a.txt"]),
+        serde_json::json!({"path": "a.txt"}),
+        serde_json::json!(123),
+        serde_json::json!(true),
+    ] {
+        assert!(
+            mcp::call(
+                &repo,
+                &work,
+                "diff",
+                &serde_json::json!({"snapshot": snap.id, "file": bad})
+            )
+            .is_err(),
+            "non-string file must fail closed"
+        );
+        assert!(
+            mcp::call(
+                &repo,
+                &work,
+                "request_restore",
+                &serde_json::json!({"snapshot": snap.id, "file": bad})
+            )
+            .is_err(),
+            "non-string file must fail closed on request_restore"
+        );
+    }
+    // Explicit null is treated as absent optional file (workspace scope).
+    assert!(mcp::call(
+        &repo,
+        &work,
+        "diff",
+        &serde_json::json!({"snapshot": snap.id, "file": null})
+    )
+    .is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_into_existing_directory_tightens_permissions_to_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let repo_dir = temp.path().join("existing-repo");
+    fs::create_dir(&repo_dir).unwrap();
+    fs::set_permissions(&repo_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let repo = Repository::init(&repo_dir, PASSPHRASE).unwrap();
+    assert_eq!(
+        fs::metadata(repo.root()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for sub in ["chunks", "snapshots", "requests"] {
+        assert_eq!(
+            fs::metadata(repo.root().join(sub))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+}
+
+#[test]
+fn open_with_key_source_wait_succeeds_after_holder_releases_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_path = temp.path().join("repo");
+    let repo = Repository::init(&repo_path, PASSPHRASE).unwrap();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        drop(repo);
+    });
+    let reopened = Repository::open_with_key_source_wait(
+        &repo_path,
+        &bunker::repository::KeySource::passphrase(PASSPHRASE),
+        std::time::Duration::from_secs(2),
+    );
+    handle.join().unwrap();
+    assert!(reopened.is_ok());
+}

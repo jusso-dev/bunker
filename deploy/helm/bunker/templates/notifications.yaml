@@ -51,6 +51,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           volumeMounts:
+            {{- if .Values.databaseCaConfigMap }}
+            - {name: database-ca, mountPath: /run/bunker-ca, readOnly: true}
+            {{- end }}
             - {name: tmp, mountPath: /tmp}
             - {name: runtime, mountPath: /run/bunker}
             - {name: config, mountPath: /run/secrets/notification-config, readOnly: true}
@@ -58,6 +61,12 @@ spec:
           resources:
             {{- toYaml .Values.notifications.resources | nindent 12 }}
       volumes:
+        {{- if .Values.databaseCaConfigMap }}
+        - name: database-ca
+          configMap:
+            name: {{ .Values.databaseCaConfigMap | quote }}
+            defaultMode: 0444
+        {{- end }}
         - name: tmp
           emptyDir: {sizeLimit: 64Mi}
         - name: runtime

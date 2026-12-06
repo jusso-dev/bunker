@@ -381,7 +381,12 @@ pub(crate) fn sleep_unless_shutdown(duration: Duration) {
 /// Remove the status socket while still holding the daemon lock.
 pub(crate) fn stopped(repo_path: &Path) {
     #[cfg(unix)]
-    let _ = fs::remove_file(repo_path.join("daemon.sock"));
+    {
+        let _ = fs::remove_file(repo_path.join("daemon.sock"));
+        if let Ok(fallback) = fallback_status_socket_path(repo_path, false) {
+            let _ = fs::remove_file(fallback);
+        }
+    }
     #[cfg(not(unix))]
     let _ = repo_path;
     if shutdown_requested() {
@@ -390,6 +395,44 @@ pub(crate) fn stopped(repo_path: &Path) {
             serde_json::json!({"event":"daemon_stopped"}),
         );
     }
+}
+#[cfg(unix)]
+fn fallback_status_socket_path(repo_path: &Path, create_dir: bool) -> Result<PathBuf> {
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    };
+    let canonical = repo_path
+        .canonicalize()
+        .unwrap_or_else(|_| repo_path.to_path_buf());
+    // macOS/Unix sun_path is bounded (104 bytes on macOS). Fall back to an owner-only
+    // directory keyed by canonical repo path when `repo/daemon.sock` exceeds SUN_LEN.
+    let uid = unsafe { libc::geteuid() };
+    let base = PathBuf::from(format!("/tmp/bunker-sock-{uid}"));
+    if create_dir {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&base) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let meta = fs::symlink_metadata(&base)?;
+    anyhow::ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid,
+        "unsafe status socket directory"
+    );
+    if create_dir {
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+    }
+    let meta = fs::symlink_metadata(&base)?;
+    anyhow::ensure!(
+        meta.permissions().mode() & 0o077 == 0,
+        "unsafe status socket directory permissions"
+    );
+    let hash = blake3::hash(canonical.as_os_str().as_bytes()).to_hex();
+    Ok(base.join(format!("{}.sock", &hash[..32])))
 }
 /// One scheduler (standalone or host) per repository.
 pub(crate) fn daemon_lock(repo_path: &Path) -> Result<fs::File> {
@@ -412,13 +455,26 @@ pub(crate) fn daemon_lock(repo_path: &Path) -> Result<fs::File> {
 #[cfg(unix)]
 pub(crate) fn bind_status_socket(repo_path: &Path) -> Result<std::os::unix::net::UnixListener> {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
-    let socket = repo_path.join("daemon.sock");
-    match fs::remove_file(&socket) {
+    let direct = repo_path.join("daemon.sock");
+    match fs::remove_file(&direct) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let listener = UnixListener::bind(&socket)?;
+    let (socket, listener) = match UnixListener::bind(&direct) {
+        Ok(listener) => (direct, listener),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            let fallback = fallback_status_socket_path(repo_path, true)?;
+            match fs::remove_file(&fallback) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+            let listener = UnixListener::bind(&fallback)?;
+            (fallback, listener)
+        }
+        Err(error) => return Err(error.into()),
+    };
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
@@ -885,8 +941,14 @@ fn finish_detection(repo: &Repository, state: &mut ScheduleState, policy: &Polic
 #[cfg(unix)]
 pub fn status(repo_path: &Path) -> Result<serde_json::Value> {
     use std::{io::Read, os::unix::net::UnixStream};
-    let stream =
-        UnixStream::connect(repo_path.join("daemon.sock")).context("daemon is not running")?;
+    let stream = match UnixStream::connect(repo_path.join("daemon.sock")) {
+        Ok(stream) => stream,
+        Err(_) => {
+            let fallback =
+                fallback_status_socket_path(repo_path, false).context("daemon is not running")?;
+            UnixStream::connect(fallback).context("daemon is not running")?
+        }
+    };
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut bytes = vec![];
     stream.take(65536).read_to_end(&mut bytes)?;

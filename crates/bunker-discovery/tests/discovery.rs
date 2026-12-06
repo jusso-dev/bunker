@@ -882,3 +882,15 @@ fn canonical_unicode_path_aliases_are_refused_without_a_filesystem_dependency() 
     assert!(identities.insert(Path::new("ordinary/é.txt")));
     assert!(!identities.insert(Path::new("ordinary/e\u{301}.txt")));
 }
+
+#[test]
+fn multi_url_command_sanitizes_credentials_in_subsequent_urls() {
+    let raw = serde_json::to_vec(&serde_json::json!({
+        "install": "curl https://example.com/setup.sh && git clone https://secret-token@git.example/org/repo"
+    }))
+    .unwrap();
+    let sanitized = sanitize(&raw, FileFormat::Json).unwrap();
+    assert!(sanitized.modified);
+    let text = String::from_utf8(sanitized.bytes).unwrap();
+    assert!(!text.contains("secret-token"));
+}

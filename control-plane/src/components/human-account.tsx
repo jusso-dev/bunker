@@ -193,7 +193,7 @@ export function RecoveryForm({
   done,
 }: {
   busy: boolean;
-  run: (action: () => Promise<void>) => Promise<void>;
+  run: (action: () => Promise<void>) => Promise<unknown>;
   done: () => void;
 }) {
   return (

@@ -11,6 +11,9 @@ hostOrigin: https://hosts.bunker.example.invalid
 identitySecret: bunker-identity
 # Must already exist in the release namespace, with a database-url key.
 existingSecret: bunker-database
+# Optional ConfigMap containing a public PostgreSQL CA bundle (e.g. rds-ca.pem),
+# mounted read-only at /run/bunker-ca in both control-plane and notifications pods.
+databaseCaConfigMap: ''
 service:
   type: ClusterIP
   annotations: {}
@@ -26,6 +29,8 @@ resources:
     memory: 1Gi
 networkPolicy:
   enabled: false
+  # Optional Kubernetes NetworkPolicyPeer list for 8443/8444 ingress. Empty allows external LB/Ingress traffic.
+  ingressFrom: []
   # Enable only after selecting the PostgreSQL server's network range.
   databaseCIDR: ''
   databasePort: 5432

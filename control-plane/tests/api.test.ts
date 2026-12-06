@@ -127,6 +127,12 @@ before(async () => {
       "utf8",
     ),
   );
+  await database().query(
+    await readFile(
+      new URL("../migrations/005_production_indexes.sql", import.meta.url),
+      "utf8",
+    ),
+  );
   await database().query("INSERT INTO organizations VALUES($1,$2)", [
     ids.org,
     "Test organization",

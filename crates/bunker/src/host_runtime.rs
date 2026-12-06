@@ -1076,7 +1076,7 @@ pub fn session_end(
     config.validate_storage_paths(repo_path, workspace)?;
     let (mut host, _) = config.open()?;
     let workspace = config.validate_workspace(workspace)?;
-    let repo = Repository::open_with_key_source(repo_path, key)?;
+    let repo = Repository::open_with_key_source_wait(repo_path, key, Duration::from_secs(15))?;
     let bindings = config.bindings(&repo, &workspace)?;
     let mut state = load_schedule(&repo, &workspace, host.identity().host)?;
     let event_key = session_key(host.identity().host, event)?;
@@ -1162,7 +1162,14 @@ pub fn run(
             serde_json::json!({"event":"host_cycle","failures":failures}),
         );
         let result = (|| -> Result<_> {
-            let repo = Repository::open_with_key_source(repo_path, key)?;
+            // Keep host certificate renewal decoupled from capture/repository failures.
+            let _ = host.refresh_identity();
+            let lock_wait = if once {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(5)
+            };
+            let repo = Repository::open_with_key_source_wait(repo_path, key, lock_wait)?;
             let bindings = config.bindings(&repo, &workspace)?;
             let mut state = load_schedule(&repo, &workspace, host.identity().host)?;
             host.set_last_success(state.last_success);
@@ -1218,9 +1225,16 @@ pub fn run(
         if once {
             break;
         }
-        let delay = 30u64
+        let mut delay = 30u64
             .saturating_mul(2u64.saturating_pow(failures.min(7)))
             .min(3600);
+        // Never sleep past the host certificate renewal window.
+        let until_renewal = (host.next_renewal_at() - chrono::Utc::now()).num_seconds();
+        if until_renewal > 0 {
+            delay = delay.min((until_renewal as u64).saturating_add(60));
+        } else {
+            delay = delay.min(60);
+        }
         if failures > 0 {
             status.update(failures, None, now().saturating_add(delay));
         }
@@ -1250,10 +1264,20 @@ impl HostStatus {
             let listener = crate::scheduler::bind_status_socket(&repo_path.canonicalize()?)?;
             listener.set_nonblocking(false)?;
             let current = status.current.clone();
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let bytes = current.lock().map(|b| b.clone()).unwrap_or_default();
-                    crate::scheduler::send_status(stream, &bytes);
+            std::thread::spawn(move || loop {
+                if crate::scheduler::shutdown_requested() {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let bytes = current.lock().map(|b| b.clone()).unwrap_or_default();
+                        crate::scheduler::send_status(stream, &bytes);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        // Back off on EMFILE/ENFILE or transient accept errors instead of spinning at 100% CPU.
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             });
         }
@@ -1285,10 +1309,7 @@ pub fn serve_mcp(
     let workspace = config.validate_workspace(workspace)?;
     let mut requester = |repo: &Repository, work: &Path, args: &serde_json::Value| {
         let snapshot = args["snapshot"].as_str().context("missing snapshot")?;
-        let file = args
-            .get("file")
-            .map(|v| v.as_str().context("file must be a string"))
-            .transpose()?;
+        let file = crate::mcp::optional_string(args, "file")?;
         Ok(serde_json::to_value(
             host.request_restore(repo, &consumed, snapshot, work, file)?,
         )?)

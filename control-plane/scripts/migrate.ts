@@ -43,6 +43,16 @@ await transaction(async (db) => {
         "utf8",
       ),
     );
+  const indexes = await db.query(
+    "SELECT version FROM schema_migrations WHERE version=5",
+  );
+  if (!indexes.rowCount)
+    await db.query(
+      await readFile(
+        new URL("../migrations/005_production_indexes.sql", import.meta.url),
+        "utf8",
+      ),
+    );
 });
 await database().end();
 console.log("Database schema is current.");

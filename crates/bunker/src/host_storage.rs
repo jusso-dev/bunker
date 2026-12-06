@@ -256,6 +256,7 @@ impl HostStorageAdapter {
         }
         let custody = Custody::open(&config.report_directory)?;
         let policy_hash = policy_digest(policy)?;
+        let runtime = tokio::runtime::Runtime::new()?;
         for snapshot in snapshots {
             self.binding
                 .config
@@ -300,7 +301,7 @@ impl HostStorageAdapter {
                 if let Some(secondary) = &secondary {
                     primary.ensure_independent(secondary)?;
                 }
-                let runtime = tokio::runtime::Runtime::new()?;
+                let runtime = &runtime;
                 runtime.block_on(async {
                     if let Some(receipt) = receipt {
                         context.validate_receipt(&receipt)?;
@@ -410,7 +411,7 @@ impl HostStorageAdapter {
                 } else {
                     ConsumerBackend::new(&primary, state.clone(), state.clone())?
                 };
-                let runtime = tokio::runtime::Runtime::new()?;
+                let runtime = &runtime;
                 runtime.block_on(async {
                     if let Some(receipt) = receipt {
                         verify_inventory(&backend, &receipt.inventory).await
@@ -430,7 +431,7 @@ impl HostStorageAdapter {
                 })?;
             } else {
                 let backend = primary.store()?;
-                let runtime = tokio::runtime::Runtime::new()?;
+                let runtime = &runtime;
                 runtime.block_on(async {
                     if let Some(receipt) = receipt {
                         context.validate_receipt(&receipt)?;

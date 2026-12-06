@@ -589,7 +589,9 @@ impl ProbeExecutor for DockerExecutor {
             "--force".into(),
             "--volumes".into(),
             name.clone(),
-        ]) {
+        ]) || (self.admin(&["version".into(), "--format={{.Server.Version}}".into()])
+            && !self.admin(&["container".into(), "inspect".into(), name.clone()]))
+        {
             self.containers.retain(|n| n != &name);
             outcome
         } else {
@@ -604,14 +606,19 @@ impl ProbeExecutor for DockerExecutor {
                 "--force".into(),
                 "--volumes".into(),
                 name.clone(),
-            ]) {
+            ]) || (self.admin(&["version".into(), "--format={{.Server.Version}}".into()])
+                && !self.admin(&["container".into(), "inspect".into(), name.clone()]))
+            {
                 self.containers.retain(|n| n != &name);
             } else {
                 failed = true;
             }
         }
         if self.volume_created {
-            if self.admin(&["volume".into(), "rm".into(), self.volume.clone()]) {
+            if self.admin(&["volume".into(), "rm".into(), self.volume.clone()])
+                || (self.admin(&["version".into(), "--format={{.Server.Version}}".into()])
+                    && !self.admin(&["volume".into(), "inspect".into(), self.volume.clone()]))
+            {
                 self.volume_created = false;
             } else {
                 failed = true;
@@ -781,13 +788,17 @@ fn bounded_process(
             Err(_) => break ProcessResult::Unavailable,
             Ok(None) => (),
         }
-        if started.elapsed() >= timeout {
+        if started.elapsed() >= timeout || crate::scheduler::shutdown_requested() {
             break ProcessResult::Timeout;
         }
         thread::sleep(Duration::from_millis(10));
     };
     drop(input);
-    kill_reap(&mut child);
+    // Only signal the process group if the leader has not already been reaped;
+    // signaling a reaped PID risks sending SIGKILL to a recycled process group.
+    if exited.is_none() {
+        kill_reap(&mut child);
+    }
     result
 }
 #[cfg(unix)]

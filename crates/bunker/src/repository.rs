@@ -256,9 +256,7 @@ fn atomic_write_inner(
         if replace {
             dir.rename(&temp, dir, path)?;
         } else {
-            // Atomic no-clobber publication; an existence check plus rename races.
-            dir.hard_link(&temp, dir, path)?;
-            dir.remove_file(&temp)?;
+            rename_noreplace(dir, &temp, Path::new(path))?;
         }
         if sync_directory {
             sync_parents(dir, parent)?;
@@ -269,6 +267,87 @@ fn atomic_write_inner(
         let _ = dir.remove_file(&temp);
     }
     result
+}
+
+fn rename_noreplace(dir: &Dir, src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use cap_fs_ext::DirExt;
+        use std::ffi::CString;
+        use std::os::{fd::AsFd, fd::AsRawFd, unix::ffi::OsStrExt};
+
+        let parent = dst.parent().unwrap_or(Path::new(""));
+        let owned_parent;
+        let parent_dir = if parent.as_os_str().is_empty() {
+            dir
+        } else {
+            let mut current = dir.open_dir_nofollow(
+                parent
+                    .components()
+                    .next()
+                    .context("missing parent component")?,
+            )?;
+            for component in parent.components().skip(1) {
+                current = current.open_dir_nofollow(component)?;
+            }
+            owned_parent = current;
+            &owned_parent
+        };
+        let src_name = CString::new(src.file_name().context("missing temp filename")?.as_bytes())?;
+        let dst_name = CString::new(
+            dst.file_name()
+                .context("missing destination filename")?
+                .as_bytes(),
+        )?;
+        let pfd = parent_dir.as_fd().as_raw_fd();
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::renameat2(
+                pfd,
+                src_name.as_ptr(),
+                pfd,
+                dst_name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe {
+            libc::renameatx_np(
+                pfd,
+                src_name.as_ptr(),
+                pfd,
+                dst_name.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        ) {
+            return Err(err.into());
+        }
+    }
+    // Fallback for platforms/filesystems without atomic no-clobber rename.
+    dir.hard_link(src, dir, dst)?;
+    dir.remove_file(src)?;
+    Ok(())
+}
+
+pub(crate) fn tx_aad_journal(id: &str) -> Vec<u8> {
+    format!("bunker-tx-journal-v1:{id}").into_bytes()
+}
+pub(crate) fn tx_aad_git_journal(id: &str) -> Vec<u8> {
+    format!("bunker-tx-git-journal-v1:{id}").into_bytes()
+}
+pub(crate) fn tx_aad_before(id: &str, index: usize) -> Vec<u8> {
+    format!("bunker-tx-before-v1:{id}:{index}").into_bytes()
+}
+pub(crate) fn tx_aad_after(id: &str, index: usize) -> Vec<u8> {
+    format!("bunker-tx-after-v1:{id}:{index}").into_bytes()
 }
 
 impl Repository {
@@ -675,8 +754,7 @@ impl Repository {
                     };
                     let (raw, executable) = read_bounded_with_executable(&source, &relative, cap)
                         .context("source_read_failed")?;
-                    let original = Zeroizing::new(raw);
-                    let content = sanitize(&relative, &original)
+                    let content = sanitize(&relative, Zeroizing::new(raw))
                         .map_err(|error| anyhow!("configuration_sanitization_failed: {error}"))?;
                     Ok((content, executable))
                 })();
@@ -821,10 +899,27 @@ impl Repository {
         );
         Ok(bytes)
     }
+    pub fn verify_file(&self, file: &FileEntry) -> Result<()> {
+        let mut hasher = blake3::Hasher::new();
+        let mut total = 0u64;
+        for id in &file.chunks {
+            let chunk = self.chunk(id)?;
+            total = total
+                .checked_add(chunk.len() as u64)
+                .context("file size overflow")?;
+            ensure!(total <= file.size, "file size mismatch");
+            hasher.update(&chunk);
+        }
+        ensure!(
+            total == file.size && hasher.finalize().to_hex().as_str() == file.hash,
+            "file integrity check failed"
+        );
+        Ok(())
+    }
     pub fn verify(&self, id: &str) -> Result<Manifest> {
         let manifest = self.manifest(id)?;
         for file in &manifest.files {
-            self.file_bytes(file)?;
+            self.verify_file(file)?;
         }
         if let Some(git) = &manifest.git {
             self.git_capture(git)?;
@@ -1058,16 +1153,13 @@ impl Repository {
         );
         let transaction = hex::encode(crypto::random::<32>());
         let base = format!("transactions/{transaction}");
+        let journal_aad = tx_aad_journal(&transaction);
         let mut journal = serde_json::json!({"id":transaction,"plan":plan,"status":"staging","applied":[],"preimages":[]});
         let save_journal = |value: &serde_json::Value| -> Result<()> {
             atomic_write(
                 &self.dir,
                 &format!("{base}/journal"),
-                &crypto::seal(
-                    &self.key,
-                    &serde_json::to_vec(value)?,
-                    transaction.as_bytes(),
-                )?,
+                &crypto::seal(&self.key, &serde_json::to_vec(value)?, &journal_aad)?,
                 true,
             )
         };
@@ -1103,7 +1195,7 @@ impl Repository {
                     atomic_write(
                         &self.dir,
                         &format!("{base}/{index}.before"),
-                        &crypto::seal(&self.key, &original, transaction.as_bytes())?,
+                        &crypto::seal(&self.key, &original, &tx_aad_before(&transaction, index))?,
                         false,
                     )?;
                 }
@@ -1111,12 +1203,13 @@ impl Repository {
                 atomic_write(
                     &self.dir,
                     &format!("{base}/{index}.after"),
-                    &crypto::seal(&self.key, &bytes, transaction.as_bytes())?,
+                    &crypto::seal(&self.key, &bytes, &tx_aad_after(&transaction, index))?,
                     false,
                 )?;
                 journal["preimages"].as_array_mut().unwrap().push(serde_json::json!({"index":index,"path":change.path,"existed":change.before.is_some(),"executable":change.before_executable}));
-                save_journal(&journal)?;
             }
+            // Persist all staged preimage metadata before auditing and mutation.
+            save_journal(&journal)?;
             // Audit and persist intent before changing any destination file.
             self.audit(
                 "restore_started",
@@ -1159,7 +1252,13 @@ impl Repository {
                     &format!("{base}/{index}.after"),
                     1024 * 1024 * 1024 + 40,
                 )?;
-                let bytes = crypto::open(&self.key, &encrypted, transaction.as_bytes())?;
+                let bytes =
+                    crypto::open(&self.key, &encrypted, &tx_aad_after(&transaction, index))?;
+                ensure!(
+                    bytes.len() as u64 == change.after_size
+                        && blake3::hash(&bytes).to_hex().as_str() == change.after,
+                    "staged restore payload integrity check failed"
+                );
                 authorize()?;
                 atomic_write_with_mode(
                     &dir,
@@ -1203,6 +1302,23 @@ impl Repository {
         }
         Ok(plan)
     }
+    pub(crate) fn open_tx_object(
+        &self,
+        aad: &[u8],
+        legacy_id: Option<&str>,
+        encrypted: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        match crypto::open(&self.key, encrypted, aad) {
+            Ok(plain) => Ok(plain),
+            Err(err) => {
+                if let Some(id) = legacy_id {
+                    crypto::open(&self.key, encrypted, id.as_bytes())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
     pub fn restore_journal(&self, id: &str) -> Result<serde_json::Value> {
         valid_id(id)?;
         let bytes = read_bounded(
@@ -1210,10 +1326,10 @@ impl Repository {
             &format!("transactions/{id}/journal"),
             MAX_MANIFEST,
         )?;
-        Ok(serde_json::from_slice(&crypto::open(
-            &self.key,
+        Ok(serde_json::from_slice(&self.open_tx_object(
+            &tx_aad_journal(id),
+            Some(id),
             &bytes,
-            id.as_bytes(),
         )?)?)
     }
     pub fn audit(&self, event: &str, detail: serde_json::Value) -> Result<()> {
@@ -1295,11 +1411,17 @@ impl Repository {
                 request["status"].as_str(),
                 Some("denied" | "expired" | "approved")
             );
-            let expired = request["status"] == "pending"
+            let expired_local = request["status"] == "pending"
                 && request["expires_at"]
                     .as_u64()
                     .is_some_and(|expiry| expiry <= now());
-            if decided || expired {
+            let expired_host = (request.get("frozen").is_some()
+                || request.get("bridge_intent").is_some())
+                && request["expires_at"]
+                    .as_str()
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .is_some_and(|expiry| expiry.timestamp() <= now() as i64);
+            if decided || expired_local || expired_host {
                 selected.push(id);
                 if selected.len() == limit {
                     break;
@@ -1392,19 +1514,22 @@ pub fn default_excluded(path: &Path) -> bool {
         .and_then(|p| p.reason(path))
         .map_or(true, |r| r.is_some())
 }
-fn sanitize(path: &str, input: &[u8]) -> Result<bunker_discovery::SanitizedContent> {
+fn sanitize(
+    path: &str,
+    mut input: Zeroizing<Vec<u8>>,
+) -> Result<bunker_discovery::SanitizedContent> {
     if agent_config(path) {
         ensure!(
             input.len() as u64 <= MAX_CONFIG,
             "configuration exceeds sanitizer cap"
         );
         bunker_discovery::sanitize(
-            input,
+            &input,
             bunker_discovery::FileFormat::for_path(Path::new(path)),
         )
     } else {
         Ok(bunker_discovery::SanitizedContent {
-            bytes: input.to_vec(),
+            bytes: std::mem::take(&mut *input),
             modified: false,
             secret_references: vec![],
         })

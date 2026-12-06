@@ -23,8 +23,8 @@ import {
   ApiError,
   digest,
   token,
-  passwordMatches,
-  passwordHash,
+  passwordMatchesAsync,
+  passwordHashAsync,
   requireOrigin,
   requireAgentTransport,
   localAgentMode,
@@ -131,7 +131,7 @@ async function actor(
 ): Promise<Actor> {
   if (fingerprint) {
     const found = await db.query(
-      "SELECT h.id FROM host_certificates c JOIN hosts h ON h.id=c.host_id AND h.tenant_id=c.tenant_id WHERE c.fingerprint=$1 AND c.tenant_id=$2 AND c.revoked_at IS NULL AND h.revoked_at IS NULL AND c.expires_at>clock_timestamp()",
+      "SELECT h.id FROM host_certificates c JOIN hosts h ON h.id=c.host_id AND h.tenant_id=c.tenant_id WHERE c.fingerprint=$1 AND c.tenant_id=$2 AND c.revoked_at IS NULL AND h.revoked_at IS NULL AND c.expires_at>clock_timestamp() FOR SHARE OF h",
       [fingerprint, tenant],
     );
     if (!found.rowCount)
@@ -144,7 +144,7 @@ async function actor(
     if (!auth.startsWith("Bearer "))
       throw new ApiError(401, "Invalid host authorization");
     const hosts = await db.query(
-      "SELECT id FROM hosts WHERE tenant_id=$1 AND token_hash=$2 AND revoked_at IS NULL",
+      "SELECT h.id FROM hosts h WHERE h.tenant_id=$1 AND h.token_hash=$2 AND h.revoked_at IS NULL FOR SHARE OF h",
       [tenant, digest(auth.slice(7))],
     );
     if (!hosts.rowCount) throw new ApiError(401, "Invalid host authorization");
@@ -172,15 +172,21 @@ async function audit(db: PoolClient, a: Actor, action: string, id?: string) {
   );
 }
 async function expire(db: PoolClient, tenant: string) {
-  const rows = await db.query(
-    "UPDATE restores SET status='expired' WHERE tenant_id=$1 AND status IN ('pending','approved') AND expires_at<=clock_timestamp() RETURNING id",
+  await db.query(
+    `WITH due AS (
+       SELECT id FROM restores
+       WHERE tenant_id=$1 AND status IN ('pending','approved') AND expires_at<=clock_timestamp()
+       ORDER BY id FOR UPDATE SKIP LOCKED
+     ),
+     updated AS (
+       UPDATE restores SET status='expired'
+       FROM due WHERE restores.id=due.id
+       RETURNING restores.id
+     )
+     INSERT INTO audit(tenant_id,actor,action,resource_id)
+     SELECT $1,'system','restore.expired',id FROM updated`,
     [tenant],
   );
-  for (const row of rows.rows)
-    await db.query(
-      "INSERT INTO audit(tenant_id,actor,action,resource_id) VALUES($1,'system','restore.expired',$2)",
-      [tenant, row.id],
-    );
 }
 async function snapshotExists(db: PoolClient, a: Actor, id: string) {
   const found = await db.query(
@@ -213,43 +219,70 @@ export async function handle(request: Request): Promise<Response> {
       parts.join("/") !== "enroll"
     )
       requireOrigin(request);
-    // Handle login separately so failed-attempt counters commit before returning 401.
+    // Handle login separately so failed-attempt counters commit before returning 401
+    // and async scrypt runs outside DB transactions/locks.
     if (parts.join("/") === "auth/login" && method === "POST") {
       const data = await body(request, S.login);
-      const response = await transaction(async (db) => {
-        const key = digest(data.email.toLowerCase());
-        await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
+      const email = data.email.toLowerCase();
+      const key = digest(email);
+      const precheck = await transaction(async (db) => {
+        await db.query(
+          "DELETE FROM login_attempts WHERE identity_hash IN (SELECT identity_hash FROM login_attempts WHERE window_start<clock_timestamp()-interval '15 minutes' ORDER BY window_start LIMIT 100 FOR UPDATE SKIP LOCKED)",
+        );
         const attempt = await db.query(
-          "SELECT failures,window_start FROM login_attempts WHERE identity_hash=$1",
+          "SELECT failures,(window_start>clock_timestamp()-interval '15 minutes') AS active FROM login_attempts WHERE identity_hash=$1",
           [key],
         );
         if (
           attempt.rowCount &&
-          Date.now() - new Date(attempt.rows[0].window_start).getTime() <
-            900000 &&
+          attempt.rows[0].active &&
+          attempt.rows[0].failures >= 10
+        )
+          return { locked: true as const };
+        const user = await db.query(
+          "SELECT id,password_hash FROM users WHERE email=$1",
+          [email],
+        );
+        return {
+          locked: false as const,
+          userId: (user.rows[0]?.id as string | undefined) ?? null,
+          passwordHash: (user.rows[0]?.password_hash as string | undefined) ?? null,
+        };
+      });
+      if (precheck.locked)
+        return json({ error: "Too many attempts; retry in 15 minutes" }, 429);
+      const dummyHash = `${"0".repeat(32)}:${"0".repeat(128)}`;
+      const local = hasLocalPassword(precheck.passwordHash);
+      const matched = await passwordMatchesAsync(
+        data.password,
+        local ? precheck.passwordHash! : dummyHash,
+      );
+      const valid = local && matched;
+      return await transaction(async (db) => {
+        await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
+        const attempt = await db.query(
+          "SELECT failures,(window_start>clock_timestamp()-interval '15 minutes') AS active FROM login_attempts WHERE identity_hash=$1",
+          [key],
+        );
+        if (
+          attempt.rowCount &&
+          attempt.rows[0].active &&
           attempt.rows[0].failures >= 10
         )
           return json({ error: "Too many attempts; retry in 15 minutes" }, 429);
-        const user = await db.query(
-          "SELECT id,password_hash FROM users WHERE email=$1 FOR UPDATE",
-          [data.email.toLowerCase()],
-        );
-        // Same expensive operation for unknown/federated-only users.
-        if (!hasLocalPassword(user.rows[0]?.password_hash))
-          passwordMatches(
-            data.password,
-            `${"0".repeat(32)}:${"0".repeat(128)}`,
+        let liveMatch = false;
+        if (valid && precheck.userId) {
+          const user = await db.query(
+            "SELECT id,password_hash FROM users WHERE id=$1 FOR UPDATE",
+            [precheck.userId],
           );
-        const valid =
-          hasLocalPassword(user.rows[0]?.password_hash) &&
-          passwordMatches(
-            data.password,
-            user.rows[0]?.password_hash ??
-              `${"0".repeat(32)}:${"0".repeat(128)}`,
-          );
-        if (!valid || !user.rowCount) {
+          liveMatch =
+            Boolean(user.rowCount) &&
+            user.rows[0].password_hash === precheck.passwordHash;
+        }
+        if (!liveMatch || !precheck.userId) {
           await db.query(
-            "INSERT INTO login_attempts VALUES($1,1,now()) ON CONFLICT(identity_hash) DO UPDATE SET failures=CASE WHEN login_attempts.window_start<now()-interval '15 minutes' THEN 1 ELSE login_attempts.failures+1 END,window_start=CASE WHEN login_attempts.window_start<now()-interval '15 minutes' THEN now() ELSE login_attempts.window_start END",
+            "INSERT INTO login_attempts VALUES($1,1,clock_timestamp()) ON CONFLICT(identity_hash) DO UPDATE SET failures=CASE WHEN login_attempts.window_start<clock_timestamp()-interval '15 minutes' THEN 1 ELSE login_attempts.failures+1 END,window_start=CASE WHEN login_attempts.window_start<clock_timestamp()-interval '15 minutes' THEN clock_timestamp() ELSE login_attempts.window_start END",
             [key],
           );
           return json({ error: "Invalid credentials" }, 401);
@@ -260,13 +293,12 @@ export async function handle(request: Request): Promise<Response> {
         const secret = token();
         await db.query(
           "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,clock_timestamp()+interval '8 hours')",
-          [digest(secret), user.rows[0].id],
+          [digest(secret), precheck.userId],
         );
         return json({ ok: true }, 200, {
           "Set-Cookie": `bunker_session=${secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${process.env.BUNKER_ORIGIN?.startsWith("https:") ? "; Secure" : ""}`,
         });
       });
-      return response;
     }
     if (parts.join("/") === "auth/providers" && method === "GET")
       return json(
@@ -283,6 +315,35 @@ export async function handle(request: Request): Promise<Response> {
         501,
         "Use the configured federated identity endpoints",
       );
+    // Reject unknown routes before checking out a DB pool connection.
+    const joined = parts.join("/");
+    const knownTopLevel =
+      (joined === "auth/logout" && method === "POST") ||
+      (joined === "auth/recovery" && method === "POST") ||
+      (joined === "auth/password" && method === "POST") ||
+      (joined === "auth/sessions" && method === "GET") ||
+      (parts[0] === "auth" &&
+        parts[1] === "sessions" &&
+        method === "POST" &&
+        ((parts.length === 3 && parts[2] === "revoke-others") ||
+          (parts.length === 4 && parts[3] === "revoke"))) ||
+      (joined === "me" && method === "GET") ||
+      (joined === "enroll" && method === "POST") ||
+      (parts[0] === "tenants" && S.uuid.safeParse(parts[1]).success);
+    if (!knownTopLevel) throw new ApiError(404, "Route not found");
+    // Pre-hash replacement passwords outside DB transactions/locks.
+    let recoveryPayload: z.infer<typeof S.passwordRecovery> | null = null;
+    let recoveryHash: string | null = null;
+    if (joined === "auth/recovery" && method === "POST") {
+      recoveryPayload = await body(request, S.passwordRecovery);
+      recoveryHash = await passwordHashAsync(recoveryPayload.newPassword);
+    }
+    let passwordPayload: z.infer<typeof S.passwordChange> | null = null;
+    let passwordNewHash: string | null = null;
+    if (joined === "auth/password" && method === "POST") {
+      passwordPayload = await body(request, S.passwordChange);
+      passwordNewHash = await passwordHashAsync(passwordPayload.newPassword);
+    }
     return await transaction(async (db) => {
       if (parts.join("/") === "auth/logout" && method === "POST") {
         const hash = sessionHash(request);
@@ -301,7 +362,7 @@ export async function handle(request: Request): Promise<Response> {
         return json({ ok: true }, 200, clearSessionCookieHeader());
       }
       if (parts.join("/") === "auth/recovery" && method === "POST") {
-        const data = await body(request, S.passwordRecovery);
+        const data = recoveryPayload!;
         const hash = digest(data.token);
         const recovery = await db.query(
           "SELECT user_id FROM password_recoveries WHERE token_hash=$1",
@@ -329,11 +390,12 @@ export async function handle(request: Request): Promise<Response> {
           data.newPassword,
           `human:${user}`,
           "password.recovered",
+          recoveryHash!,
         );
         return json({ ok: true }, 200, clearSessionCookieHeader());
       }
       if (parts.join("/") === "auth/password" && method === "POST") {
-        const data = await body(request, S.passwordChange);
+        const data = passwordPayload!;
         const user = await human(db, request, true);
         const found = (
           await db.query("SELECT email,password_hash FROM users WHERE id=$1", [
@@ -348,17 +410,16 @@ export async function handle(request: Request): Promise<Response> {
         // Share the login throttle; return failures so their counter commits.
         const key = digest(found.email);
         const attempt = await db.query(
-          "SELECT failures,window_start FROM login_attempts WHERE identity_hash=$1",
+          "SELECT failures,(window_start>clock_timestamp()-interval '15 minutes') AS active FROM login_attempts WHERE identity_hash=$1",
           [key],
         );
         if (
           attempt.rowCount &&
-          Date.now() - new Date(attempt.rows[0].window_start).getTime() <
-            900000 &&
+          attempt.rows[0].active &&
           attempt.rows[0].failures >= 10
         )
           return json({ error: "Too many attempts; retry in 15 minutes" }, 429);
-        if (!passwordMatches(data.currentPassword, found.password_hash)) {
+        if (!(await passwordMatchesAsync(data.currentPassword, found.password_hash))) {
           await db.query(
             "INSERT INTO login_attempts VALUES($1,1,clock_timestamp()) ON CONFLICT(identity_hash) DO UPDATE SET failures=CASE WHEN login_attempts.window_start<clock_timestamp()-interval '15 minutes' THEN 1 ELSE login_attempts.failures+1 END,window_start=CASE WHEN login_attempts.window_start<clock_timestamp()-interval '15 minutes' THEN clock_timestamp() ELSE login_attempts.window_start END",
             [key],
@@ -371,6 +432,7 @@ export async function handle(request: Request): Promise<Response> {
           data.newPassword,
           `human:${user}`,
           "password.changed",
+          passwordNewHash!,
         );
         return json({ ok: true }, 200, clearSessionCookieHeader());
       }
@@ -517,58 +579,15 @@ export async function handle(request: Request): Promise<Response> {
         throw new ApiError(404, "Route not found");
       // PostgreSQL UUID equality ignores hex case; lock keys must do the same.
       parts[1] = parts[1].toLowerCase();
-      // Readers hold a shared tenant lock through commit. Membership mutations
-      // take it exclusively BEFORE authentication, then recheck the actor's role.
-      // This also serializes concurrent demotions/removals of the last admins.
-      if (!fingerprint && !request.headers.has("authorization")) {
-        const exclusive = parts[2] === "members" && method === "POST";
-        await db.query(
-          `SELECT pg_advisory_xact_lock${exclusive ? "" : "_shared"}(hashtextextended($1,0))`,
-          [`membership:${parts[1]}`],
-        );
-      }
-      const a = await actor(db, request, parts[1], fingerprint),
-        resource = parts[2],
+      const resource = parts[2],
         id = parts[3];
       if (id && !S.uuid.safeParse(id).success)
         throw new ApiError(400, "Invalid resource ID");
-      if (
+      const certRoute =
         parts.length === 5 &&
         resource === "hosts" &&
         parts[4] === "certificate" &&
-        method === "POST"
-      ) {
-        hostOnly(a);
-        if (!fingerprint || a.id !== id)
-          throw new ApiError(
-            403,
-            "This host's valid mTLS identity is required",
-          );
-        const data = await body(request, S.certificateRequest);
-        const certificate = await issueCertificate(data.csr, a.tenant, a.id);
-        await db.query(
-          "INSERT INTO host_certificates(fingerprint,tenant_id,host_id,serial,expires_at) VALUES($1,$2,$3,$4,$5)",
-          [
-            certificate.fingerprint,
-            a.tenant,
-            a.id,
-            certificate.serial,
-            certificate.expiresAt,
-          ],
-        );
-        await audit(db, a, "host.certificate-issued", a.id);
-        return json(
-          {
-            hostId: a.id,
-            tenantId: a.tenant,
-            transport: "mtls",
-            certificate: certificate.certificate,
-            trustChain: certificate.trustChain,
-            expiresAt: certificate.expiresAt,
-          },
-          201,
-        );
-      }
+        method === "POST";
       const collection = parts.length === 3;
       const item = parts.length === 4;
       const actionRoute = parts.length === 5;
@@ -609,8 +628,52 @@ export async function handle(request: Request): Promise<Response> {
                 (resource === "alerts" && parts[4] === "acknowledge") ||
                 (resource === "hosts" && parts[4] === "revoke") ||
                 (resource === "members" && parts[4] === "revoke")))));
-      if (!validRoute) throw new ApiError(404, "Route not found");
-      await expire(db, a.tenant);
+      if (!certRoute && !validRoute) throw new ApiError(404, "Route not found");
+      // Authenticate and check initial tenant role BEFORE acquiring the tenant
+      // advisory lock so unauthenticated callers or non-admins cannot queue behind
+      // or block legitimate traffic, then re-verify live membership under the lock.
+      if (!fingerprint && !request.headers.has("authorization")) {
+        const exclusive = resource === "members" && method === "POST";
+        const preActor = await actor(db, request, parts[1], null);
+        if (exclusive) permit(preActor, ["admin"]);
+        await db.query(
+          `SELECT pg_advisory_xact_lock${exclusive ? "" : "_shared"}(hashtextextended($1,0))`,
+          [`membership:${parts[1]}`],
+        );
+      }
+      const a = await actor(db, request, parts[1], fingerprint);
+      if (certRoute) {
+        hostOnly(a);
+        if (!fingerprint || a.id !== id)
+          throw new ApiError(
+            403,
+            "This host's valid mTLS identity is required",
+          );
+        const data = await body(request, S.certificateRequest);
+        const certificate = await issueCertificate(data.csr, a.tenant, a.id);
+        await db.query(
+          "INSERT INTO host_certificates(fingerprint,tenant_id,host_id,serial,expires_at) VALUES($1,$2,$3,$4,$5)",
+          [
+            certificate.fingerprint,
+            a.tenant,
+            a.id,
+            certificate.serial,
+            certificate.expiresAt,
+          ],
+        );
+        await audit(db, a, "host.certificate-issued", a.id);
+        return json(
+          {
+            hostId: a.id,
+            tenantId: a.tenant,
+            transport: "mtls",
+            certificate: certificate.certificate,
+            trustChain: certificate.trustChain,
+            expiresAt: certificate.expiresAt,
+          },
+          201,
+        );
+      }
       if (resource === "tenants" && method === "POST") {
         permit(a, ["admin"]);
         const data = await body(request, S.tenant);
@@ -681,13 +744,32 @@ export async function handle(request: Request): Promise<Response> {
           await db.query("INSERT INTO users VALUES($1,$2,$3)", [
             user,
             data.email.toLowerCase(),
-            passwordHash(data.password),
+            await passwordHashAsync(data.password),
           ]);
-        } else if (data.password)
-          throw new ApiError(
-            400,
-            "Existing account passwords cannot be changed through membership administration",
-          );
+        } else {
+          // Enforce organization isolation: tenant admins may only manage accounts
+          // that already belong exclusively to their organization.
+          const scope = (
+            await db.query(
+              `SELECT
+                 EXISTS(SELECT 1 FROM memberships m JOIN tenants t ON t.id=m.tenant_id
+                        WHERE m.user_id=$1 AND t.organization_id=(SELECT organization_id FROM tenants WHERE id=$2)) AS same_org,
+                 EXISTS(SELECT 1 FROM memberships m JOIN tenants t ON t.id=m.tenant_id
+                        WHERE m.user_id=$1 AND t.organization_id<>(SELECT organization_id FROM tenants WHERE id=$2)) AS foreign_org`,
+              [user, a.tenant],
+            )
+          ).rows[0];
+          if (!scope.same_org || scope.foreign_org)
+            throw new ApiError(
+              403,
+              "Existing account cannot be added across organization boundaries",
+            );
+          if (data.password)
+            throw new ApiError(
+              400,
+              "Existing account passwords cannot be changed through membership administration",
+            );
+        }
         if (user === a.id)
           throw new ApiError(409, "Cannot change your own role");
         if (data.role !== "admin") {
@@ -715,7 +797,7 @@ export async function handle(request: Request): Promise<Response> {
           secret = token(),
           newId = randomUUID();
         await db.query(
-          "INSERT INTO enrollments(id,tenant_id,token_hash,name,expires_at) VALUES($1,$2,$3,$4,now()+interval '10 minutes')",
+          "INSERT INTO enrollments(id,tenant_id,token_hash,name,expires_at) VALUES($1,$2,$3,$4,clock_timestamp()+interval '10 minutes')",
           [newId, a.tenant, digest(secret), data.name],
         );
         await audit(db, a, "enrollment.created", newId);
@@ -734,7 +816,7 @@ export async function handle(request: Request): Promise<Response> {
         );
         if (!result.rowCount) throw new ApiError(404, "Host not found");
         await db.query(
-          "UPDATE host_certificates SET revoked_at=clock_timestamp() WHERE tenant_id=$1 AND host_id=$2",
+          "UPDATE host_certificates SET revoked_at=clock_timestamp() WHERE tenant_id=$1 AND host_id=$2 AND revoked_at IS NULL",
           [a.tenant, id],
         );
         await audit(db, a, "host.revoked", id);
@@ -835,16 +917,17 @@ export async function handle(request: Request): Promise<Response> {
           throw new ApiError(409, "Snapshot manifest does not match");
         const newId = randomUUID();
         await db.query(
-          "INSERT INTO restores(id,tenant_id,host_id,snapshot_id,body,status,expires_at) VALUES($1,$2,$3,$4,$5,'pending',now()+interval '15 minutes')",
+          "INSERT INTO restores(id,tenant_id,host_id,snapshot_id,body,status,expires_at) VALUES($1,$2,$3,$4,$5,'pending',clock_timestamp()+interval '15 minutes')",
           [newId, a.tenant, a.id, data.snapshotId, data],
         );
         await audit(db, a, "restore.requested", newId);
         return json({ id: newId, status: "pending" }, 201);
       }
       if (resource === "restores" && id && method === "POST") {
+        await expire(db, a.tenant);
         const row = (
           await db.query(
-            "SELECT * FROM restores WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            "SELECT *,(expires_at<=clock_timestamp()) AS expired FROM restores WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
             [a.tenant, id],
           )
         ).rows[0];
@@ -854,10 +937,7 @@ export async function handle(request: Request): Promise<Response> {
         if (action === "decision") {
           permit(a, ["admin", "approver"]);
           const data = await body(request, S.decision);
-          if (
-            row.status !== "pending" ||
-            new Date(row.expires_at).getTime() <= Date.now()
-          )
+          if (row.status !== "pending" || row.expired)
             throw new ApiError(409, "Request is no longer pending");
           if (
             data.diffDigest !== row.body.diffDigest ||
@@ -880,7 +960,7 @@ export async function handle(request: Request): Promise<Response> {
           const data = await body(request, S.claim);
           if (
             row.status !== "approved" ||
-            new Date(row.expires_at).getTime() <= Date.now() ||
+            row.expired ||
             data.diffDigest !== row.body.diffDigest
           )
             throw new ApiError(409, "No matching live approval");
@@ -1012,6 +1092,8 @@ export async function handle(request: Request): Promise<Response> {
       ) {
         if (resource === "audit" && a.kind === "host")
           throw new ApiError(403, "Human access required");
+        if (resource === "restores" || resource === "audit")
+          await expire(db, a.tenant);
         const values: unknown[] = [a.tenant];
         let where = "tenant_id=$1";
         if (a.kind === "host") {
@@ -1038,6 +1120,7 @@ export async function handle(request: Request): Promise<Response> {
       }
       if (resource === "export" && method === "GET") {
         permit(a, ["admin", "operator", "viewer", "approver"]);
+        await expire(db, a.tenant);
         const report: Record<string, unknown> = {
           generatedAt: new Date().toISOString(),
           tenantId: a.tenant,

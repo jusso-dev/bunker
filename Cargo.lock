@@ -642,6 +642,7 @@ dependencies = [
  "anyhow",
  "bunker-discovery",
  "flate2",
+ "libc",
  "serde",
  "serde_json",
  "sha1 0.10.7",
