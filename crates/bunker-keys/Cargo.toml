@@ -10,7 +10,7 @@ anyhow = "1"
 async-trait = "0.1"
 aws-lc-rs = "1.19"
 aws-sdk-kms = { version = "=1.93.0", default-features = false, features = ["default-https-client", "rt-tokio", "behavior-version-latest"] }
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1"
 chacha20poly1305 = "0.11"
 crc32c = "0.6"
