@@ -1,5 +1,6 @@
 import {
   randomBytes,
+  scrypt,
   scryptSync,
   timingSafeEqual,
   createHash,
@@ -14,6 +15,26 @@ export function passwordHash(password: string) {
 export function passwordMatches(password: string, encoded: string) {
   const [salt, hash] = encoded.split(":");
   const actual = scryptSync(password, salt, 64);
+  const expected = Buffer.from(hash, "hex");
+  return expected.length === actual.length && timingSafeEqual(actual, expected);
+}
+function scryptAsync(password: string, salt: string, keylen: number) {
+  return new Promise<Buffer>((resolve, reject) => {
+    scrypt(password, salt, keylen, (err, derived) => {
+      if (err) reject(err);
+      else resolve(derived);
+    });
+  });
+}
+export async function passwordHashAsync(password: string) {
+  const salt = randomBytes(16).toString("hex");
+  const derived = await scryptAsync(password, salt, 64);
+  return `${salt}:${derived.toString("hex")}`;
+}
+export async function passwordMatchesAsync(password: string, encoded: string) {
+  const [salt, hash] = encoded.split(":");
+  if (!salt || !hash) return false;
+  const actual = await scryptAsync(password, salt, 64);
   const expected = Buffer.from(hash, "hex");
   return expected.length === actual.length && timingSafeEqual(actual, expected);
 }

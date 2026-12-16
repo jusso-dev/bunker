@@ -503,27 +503,31 @@ impl ConsumerBackend {
         self.0.tokens.begin_refresh(&oauth.reference, &oauth.refresh).map_err(|_| anyhow!("OAuth refresh requires durable private token-store intent or operator rebinding"))?;
         // Never retry a refresh automatically: a lost response may contain a rotated token.
         oauth.refresh_uncertain = true;
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "refresh_token")
-            .append_pair("client_id", &oauth.client_id)
-            .append_pair("client_secret", &oauth.client_secret)
-            .append_pair("refresh_token", &oauth.refresh)
-            .finish();
+        let mut body = Zeroizing::new(
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("grant_type", "refresh_token")
+                .append_pair("client_id", &oauth.client_id)
+                .append_pair("client_secret", &oauth.client_secret)
+                .append_pair("refresh_token", &oauth.refresh)
+                .finish()
+                .into_bytes(),
+        );
         let endpoint = if self.google() {
             "https://oauth2.googleapis.com/token"
         } else {
             "https://login.microsoftonline.com/common/oauth2/v2.0/token"
         };
-        let response = self.send(Request {
+        let mut response = self.send(Request {
             method: Method::POST,
             url: fixed_url(endpoint)?,
             headers: HeaderMap::from_iter([(
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/x-www-form-urlencoded"),
             )]),
-            body: body.into_bytes(),
+            body: std::mem::take(&mut *body),
             maximum_response: MAX_CONTROL,
         })?;
+        let response_body = Zeroizing::new(std::mem::take(&mut response.body));
         ensure!(
             response.status == 200,
             "OAuth refresh rejected; operator rebinding or reauthorization required"
@@ -535,7 +539,7 @@ impl ConsumerBackend {
             token_type: Option<serde_json::Value>,
             expires_in: Option<serde_json::Value>,
         }
-        let token: Token = serde_json::from_slice(&response.body).map_err(|_| {
+        let token: Token = serde_json::from_slice(&response_body).map_err(|_| {
             anyhow!("invalid OAuth response; operator credential recovery may be required")
         })?;
         if let Some(rotated) = token.refresh_token {
@@ -595,8 +599,9 @@ impl ConsumerBackend {
         maximum_response: u64,
     ) -> Result<Response> {
         let token = self.access_token()?;
-        let mut value = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
-            .map_err(|_| anyhow!("invalid OAuth authorization"))?;
+        let auth = Zeroizing::new(format!("Bearer {}", token.as_str()));
+        let mut value =
+            HeaderValue::from_str(&auth).map_err(|_| anyhow!("invalid OAuth authorization"))?;
         value.set_sensitive(true);
         headers.insert(http::header::AUTHORIZATION, value);
         self.send(Request {
@@ -945,8 +950,12 @@ impl ConsumerBackend {
             })?;
             if end < bytes.len() {
                 let progress: UploadProgress = decode_ok(response, &[202])?;
+                let open_range = format!("{end}-");
+                let closed_range = format!("{end}-{}", bytes.len() - 1);
                 ensure!(
-                    progress.next_expected_ranges == [format!("{end}-")],
+                    progress.next_expected_ranges.len() == 1
+                        && (progress.next_expected_ranges[0] == open_range
+                            || progress.next_expected_ranges[0] == closed_range),
                     "unexpected OneDrive upload progress"
                 );
                 validate_expiry(progress.expiration_date_time, self.0.clock.now())?;

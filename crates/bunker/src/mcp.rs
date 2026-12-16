@@ -9,13 +9,17 @@ use std::{
 fn argument<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args[key].as_str().with_context(|| format!("missing {key}"))
 }
+pub(crate) fn optional_string<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => bail!("{key} must be a string"),
+    }
+}
 fn public_plan(repo: &Repository, workspace: &Path, args: &Value) -> Result<Value> {
+    let file = optional_string(args, "file")?;
     let plan = repo
-        .plan(
-            argument(args, "snapshot")?,
-            workspace,
-            args["file"].as_str(),
-        )
+        .plan(argument(args, "snapshot")?, workspace, file)
         .map_err(|_| anyhow::anyhow!("restore plan unavailable; inspect it locally"))?;
     // Explicit metadata allowlist: future plan fields (including Git refs) must
     // not silently become an MCP plaintext export surface.
@@ -33,8 +37,9 @@ pub fn call(repo: &Repository, workspace: &Path, name: &str, args: &Value) -> Re
         "list_snapshots" => Ok(json!(repo.list()?.iter().map(|m|json!({"id":m.id,"created_at":m.created_at,"agent":m.agent,"session":m.session,"files":m.files.len()})).collect::<Vec<_>>())),
         "diff" => public_plan(repo, workspace, args),
         "request_restore" => {
+            let file = optional_string(args, "file")?;
             let plan = public_plan(repo, workspace, args)?;
-            let id = repo.save_request(&json!({"plan":plan,"file":args["file"].as_str(),"expires_at":now()+900,"status":"pending"}))?;
+            let id = repo.save_request(&json!({"plan":plan,"file":file,"expires_at":now()+900,"status":"pending"}))?;
             Ok(json!({"request_id":id,"status":"pending","expires_in_seconds":900,"message":"Request saved locally. Execution is unavailable without a configured independently authenticated control-plane bridge. No files were changed."}))
         },
         _ => bail!("unknown tool; only list_snapshots, diff and request_restore are available")
@@ -111,20 +116,24 @@ pub fn serve_with_requester(
                 {"name":"diff","description":"Preview metadata, size and executable-mode changes only; content remains local","inputSchema":{"type":"object","properties":{"snapshot":{"type":"string"},"file":{"type":"string"}},"required":["snapshot"],"additionalProperties":false}},
                 {"name":"request_restore","description":"Request human approval; never executes a restore","inputSchema":{"type":"object","properties":{"snapshot":{"type":"string"},"file":{"type":"string"}},"required":["snapshot"],"additionalProperties":false}}
             ]})),
-            Some("tools/call") => match Repository::open_with_key_source(repo_path, key_source)
-                .and_then(|repo| {
-                    if request["params"]["name"] == "request_restore" {
-                        if let Some(requester) = requester.as_deref_mut() {
-                            return requester(&repo, workspace, &request["params"]["arguments"]);
-                        }
+            Some("tools/call") => match Repository::open_with_key_source_wait(
+                repo_path,
+                key_source,
+                std::time::Duration::from_secs(10),
+            )
+            .and_then(|repo| {
+                if request["params"]["name"] == "request_restore" {
+                    if let Some(requester) = requester.as_deref_mut() {
+                        return requester(&repo, workspace, &request["params"]["arguments"]);
                     }
-                    call(
-                        &repo,
-                        workspace,
-                        request["params"]["name"].as_str().unwrap_or(""),
-                        &request["params"]["arguments"],
-                    )
-                }) {
+                }
+                call(
+                    &repo,
+                    workspace,
+                    request["params"]["name"].as_str().unwrap_or(""),
+                    &request["params"]["arguments"],
+                )
+            }) {
                 Ok(value) => {
                     Ok(json!({"content":[{"type":"text","text":serde_json::to_string(&value)?}]}))
                 }

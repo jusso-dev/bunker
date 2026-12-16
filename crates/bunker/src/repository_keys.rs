@@ -189,6 +189,13 @@ fn key_identity(key: &[u8; 32]) -> String {
         .to_string()
 }
 fn open_locked(path: &Path) -> Result<(PathBuf, Dir, fs::File)> {
+    open_locked_with_wait(path, std::time::Duration::ZERO)
+}
+
+fn open_locked_with_wait(
+    path: &Path,
+    wait: std::time::Duration,
+) -> Result<(PathBuf, Dir, fs::File)> {
     let root = path.canonicalize().context("repository does not exist")?;
     let dir = Dir::open_ambient_dir(&root, ambient_authority())?;
     let mut options = OpenOptions::new();
@@ -201,10 +208,47 @@ fn open_locked(path: &Path) -> Result<(PathBuf, Dir, fs::File)> {
     {
         use cap_std::fs::OpenOptionsExt;
         options.mode(0o600);
+        options.custom_flags(libc::O_NONBLOCK);
     }
     let lock = dir.open_with("lock", &options)?.into_std();
-    lock.try_lock_exclusive().context("repository is busy")?;
-    Ok((root, dir, lock))
+    ensure!(lock.metadata()?.is_file(), "repository lock is not a file");
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match lock.try_lock_exclusive() {
+            Ok(()) => return Ok((root, dir, lock)),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => return Err(err).context("repository is busy"),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn tighten_dir_mode(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten_dir_mode(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Dir, name: &str) -> Result<()> {
+    use cap_std::fs::{DirBuilder, DirBuilderExt};
+    let mut builder = DirBuilder::new();
+    builder.mode(0o700);
+    dir.create_dir_with(name, &builder)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Dir, name: &str) -> Result<()> {
+    dir.create_dir(name)?;
+    Ok(())
 }
 impl Repository {
     pub(crate) fn metadata_token(&self, domain: &str, bytes: &[u8]) -> Result<String> {
@@ -263,7 +307,7 @@ impl Repository {
         let key = Zeroizing::new(crypto::random::<32>());
         let header = source.wrap(&key, key_identity(&key))?;
         for name in ["chunks", "snapshots", "requests"] {
-            dir.create_dir(name)?;
+            create_private_dir(&dir, name)?;
         }
         let bytes = serde_json::to_vec(&header)?;
         atomic_write(&dir, "repository.json", &bytes, false)?;
@@ -274,9 +318,10 @@ impl Repository {
                 fs::read_dir(path)?.next().is_none(),
                 "repository destination changed"
             );
+            tighten_dir_mode(path)?;
             let (root, target, target_lock) = open_locked(path)?;
             for name in ["chunks", "snapshots", "requests"] {
-                target.create_dir(name)?;
+                create_private_dir(&target, name)?;
             }
             atomic_write(&target, "repository.json", &bytes, false)?;
             return Ok(Self {
@@ -287,12 +332,14 @@ impl Repository {
                 _lock: target_lock,
             });
         }
+        super::sync_ambient_dir(staging.path())?;
         // Windows refuses to rename a directory holding open handles; publish
         // closed, then relock and require the exact header that was staged.
         #[cfg(windows)]
         let (dir, lock) = {
             drop((dir, lock));
             crate::storage::publish_recovery(staging.path(), path)?;
+            let _ = staging.keep();
             let (_, dir, lock) = open_locked(path)?;
             ensure!(
                 read_bounded(&dir, "repository.json", 8192)? == bytes,
@@ -301,7 +348,10 @@ impl Repository {
             (dir, lock)
         };
         #[cfg(not(windows))]
-        crate::storage::publish_recovery(staging.path(), path)?;
+        {
+            crate::storage::publish_recovery(staging.path(), path)?;
+            let _ = staging.keep();
+        }
         super::sync_ambient_dir(parent)?;
         let root = path.canonicalize()?;
         Ok(Self {
@@ -313,7 +363,14 @@ impl Repository {
         })
     }
     pub fn open_with_key_source(path: &Path, source: &KeySource) -> Result<Self> {
-        let (root, dir, lock) = open_locked(path)?;
+        Self::open_with_key_source_wait(path, source, std::time::Duration::ZERO)
+    }
+    pub fn open_with_key_source_wait(
+        path: &Path,
+        source: &KeySource,
+        wait: std::time::Duration,
+    ) -> Result<Self> {
+        let (root, dir, lock) = open_locked_with_wait(path, wait)?;
         let bytes = read_bounded(&dir, "repository.json", 8192)?;
         let header: Header = serde_json::from_slice(&bytes)?;
         let key = source.unwrap(&header)?;

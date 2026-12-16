@@ -375,7 +375,9 @@ pub async fn recover(
         false,
     )?;
     drop(repo);
+    crate::repository::sync_ambient_dir(staging.path())?;
     storage::publish_recovery(staging.path(), destination)?;
+    let _ = staging.keep();
     crate::repository::sync_ambient_dir(parent)?;
     Ok(snapshots.len())
 }

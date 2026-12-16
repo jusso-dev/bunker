@@ -12,6 +12,7 @@ spec:
       labels: {app.kubernetes.io/name: bunker, app.kubernetes.io/instance: {{ .Release.Name | quote }}}
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -50,6 +51,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           volumeMounts:
+            {{- if .Values.databaseCaConfigMap }}
+            - {name: database-ca, mountPath: /run/bunker-ca, readOnly: true}
+            {{- end }}
             {{- if .Values.notifications.enabled }}
             - {name: notification-config, mountPath: /run/secrets/notification-config, readOnly: true}
             {{- end }}
@@ -57,6 +61,10 @@ spec:
             - {name: identity-source, mountPath: /run/secrets/bunker, readOnly: true}
             - {name: identity-runtime, mountPath: /run/bunker}
             - {name: next-cache, mountPath: /app/control-plane/.next/cache}
+          lifecycle:
+            preStop:
+              exec:
+                command: [node, -e, 'setTimeout(() => {}, 5000)']
           readinessProbe:
             exec:
               command: [node, control-plane/scripts/healthcheck.mjs]
@@ -70,6 +78,12 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
+        {{- if .Values.databaseCaConfigMap }}
+        - name: database-ca
+          configMap:
+            name: {{ .Values.databaseCaConfigMap | quote }}
+            defaultMode: 0444
+        {{- end }}
         {{- if .Values.notifications.enabled }}
         - name: notification-config
           secret:

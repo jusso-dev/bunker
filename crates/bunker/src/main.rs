@@ -699,9 +699,13 @@ fn run() -> Result<()> {
     }
     if matches!(
         cli.command,
-        Command::Daemon { once: false, .. }
+        Command::Daemon { .. }
             | Command::Host {
-                action: HostAction::Run { once: false, .. },
+                action: HostAction::Run { .. },
+                ..
+            }
+            | Command::RestoreTest {
+                probe_config: Some(_),
                 ..
             }
     ) {

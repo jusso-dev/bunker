@@ -233,7 +233,7 @@ impl Repository {
         atomic_write(
             &self.dir,
             &format!("transactions/{id}/git-journal"),
-            &crypto::seal(&self.key, &bytes, id.as_bytes())?,
+            &crypto::seal(&self.key, &bytes, &tx_aad_git_journal(id))?,
             false,
         )
     }
@@ -243,10 +243,10 @@ impl Repository {
             return Ok(None);
         }
         let encrypted = read_bounded(&self.dir, &path, MAX_MANIFEST + 40)?;
-        Ok(Some(serde_json::from_slice(&crypto::open(
-            &self.key,
+        Ok(Some(serde_json::from_slice(&self.open_tx_object(
+            &tx_aad_git_journal(id),
+            Some(id),
             &encrypted,
-            id.as_bytes(),
         )?)?))
     }
     fn recovery_state(
@@ -305,7 +305,7 @@ impl Repository {
                     &format!("transactions/{id}/{index}.before"),
                     1024 * 1024 * 1024 + 40,
                 )?;
-                let plain = crypto::open(&self.key, &bytes, id.as_bytes())?;
+                let plain = self.open_tx_object(&tx_aad_before(id, index), Some(id), &bytes)?;
                 ensure!(
                     Some(blake3::hash(&plain).to_hex().to_string()) == change.before
                         && Some(plain.len() as u64) == change.before_size,
@@ -355,6 +355,7 @@ impl Repository {
                     git_state.insert(path.to_owned(), fingerprint(path)?);
                 }
             }
+            reject_symlinks(&dir, ".git/refs")?;
             for entry in walkdir::WalkDir::new(destination.join(".git/refs"))
                 .follow_links(false)
                 .into_iter()
@@ -369,8 +370,9 @@ impl Repository {
                     .path()
                     .strip_prefix(destination)?
                     .to_str()
-                    .context("invalid ref path")?;
-                git_state.insert(path.to_owned(), fingerprint(path)?);
+                    .context("invalid ref path")?
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                git_state.insert(path.clone(), fingerprint(&path)?);
             }
         }
         let confirmation = blake3::keyed_hash(
@@ -422,11 +424,12 @@ impl Repository {
             preview.confirmation == confirmation,
             "recovery confirmation missing or stale"
         );
+        let journal_aad = tx_aad_journal(id);
         let save = |journal: &serde_json::Value| -> Result<()> {
             atomic_write(
                 &self.dir,
                 &format!("transactions/{id}/journal"),
-                &crypto::seal(&self.key, &serde_json::to_vec(journal)?, id.as_bytes())?,
+                &crypto::seal(&self.key, &serde_json::to_vec(journal)?, &journal_aad)?,
                 true,
             )
         };
@@ -459,7 +462,12 @@ impl Repository {
                     &format!("transactions/{id}/{index}.before"),
                     1024 * 1024 * 1024 + 40,
                 )?;
-                let plain = crypto::open(&self.key, &bytes, id.as_bytes())?;
+                let plain = self.open_tx_object(&tx_aad_before(id, index), Some(id), &bytes)?;
+                ensure!(
+                    Some(blake3::hash(&plain).to_hex().to_string()) == change.before
+                        && Some(plain.len() as u64) == change.before_size,
+                    "invalid recovery preimage"
+                );
                 atomic_write_with_mode(
                     &dir,
                     &change.path,

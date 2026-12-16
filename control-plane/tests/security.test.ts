@@ -3,17 +3,26 @@ import assert from "node:assert/strict";
 import {
   passwordHash,
   passwordMatches,
+  passwordHashAsync,
+  passwordMatchesAsync,
   digest,
   requireOrigin,
   requireAgentTransport,
 } from "../src/lib/security";
 import * as s from "../src/lib/schemas";
-test("salted password hashing verifies only correct passwords", () => {
+test("salted password hashing verifies only correct passwords", async () => {
   const a = passwordHash("a sufficiently long password"),
     b = passwordHash("a sufficiently long password");
   assert.notEqual(a, b);
   assert.equal(passwordMatches("a sufficiently long password", a), true);
   assert.equal(passwordMatches("wrong password", a), false);
+  const c = await passwordHashAsync("another sufficiently long password");
+  assert.equal(
+    await passwordMatchesAsync("another sufficiently long password", c),
+    true,
+  );
+  assert.equal(await passwordMatchesAsync("wrong password", c), false);
+  assert.equal(await passwordMatchesAsync("wrong password", "malformed"), false);
   assert.equal(digest("secret").length, 64);
 });
 test("metadata schemas reject content, keys, malformed digests, unsupported channels", () => {

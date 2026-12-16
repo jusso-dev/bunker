@@ -1,10 +1,20 @@
-<!-- WinSW wrapper template; bunker itself is not a Windows SCM service. -->
+<!-- WinSW wrapper template; bunker itself is not a Windows SCM service.
+     Configure <serviceaccount> with the dedicated least-privilege Windows user
+     that encrypted passphrase.dpapi.xml under CurrentUser DPAPI and owns the
+     repository directory (never run under LocalSystem). -->
 <service>
   <id>Bunker</id>
   <name>Bunker backup daemon</name>
   <description>Local encrypted workspace snapshots</description>
-  <executable>powershell.exe</executable>
-  <arguments>-NoProfile -NonInteractive -File "%BASE%\run-daemon.ps1"</arguments>
+  <executable>%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe</executable>
+  <arguments>-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "%BASE%\run-daemon.ps1"</arguments>
+  <!-- Replace with the dedicated service account matching passphrase.dpapi.xml:
+  <serviceaccount>
+    <username>.\bunker-svc</username>
+    <password>REPLACE_VIA_PROTECTED_PROVISIONING</password>
+    <allowservicelogon>true</allowservicelogon>
+  </serviceaccount>
+  -->
   <startmode>Manual</startmode>
   <onfailure action="restart" delay="15 sec" />
   <log mode="roll" />

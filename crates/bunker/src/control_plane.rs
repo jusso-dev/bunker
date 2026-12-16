@@ -134,6 +134,9 @@ impl Credentials {
         );
         Ok(())
     }
+    pub fn certificate_pem(&self) -> &str {
+        &self.certificate
+    }
     fn validate(&self) -> Result<()> {
         validate_certificate(
             &self.private_key,
@@ -179,11 +182,39 @@ impl CredentialStore {
         crate::win_acl::check_file(temporary.as_file())?;
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
+        let _ = self.dir.join("identity.json");
         temporary
             .persist(self.dir.join("identity.json"))
             .map_err(|_| anyhow::anyhow!("persist host credential state"))?;
         crate::repository::sync_ambient_dir(&self.dir)?;
         Ok(())
+    }
+    /// Serializes concurrent certificate renewals across co-located host processes
+    /// (daemon, session hooks, MCP server) using an owner-only advisory lockfile.
+    pub fn lock_renewal(&self) -> Result<std::fs::File> {
+        use fs2::FileExt;
+        let path = self.dir.join("identity.lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options
+            .open(&path)
+            .context("open host credential renewal lock")?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "host credential renewal lock is not a file"
+        );
+        #[cfg(windows)]
+        crate::win_acl::check_file(&file)?;
+        file.lock_exclusive()
+            .context("lock host credential renewal")?;
+        Ok(file)
     }
 }
 
@@ -385,8 +416,21 @@ impl MtlsTransport {
         credentials: &Credentials,
     ) -> Result<Self> {
         credentials.validate()?;
-        let mut pem = Zeroizing::new(credentials.private_key.clone());
+        // Pre-allocate exact capacity so private key bytes are never copied into
+        // an unzeroized heap allocation during String growth.
+        let capacity = credentials.private_key.len()
+            + credentials.certificate.len()
+            + credentials.client_chain.len()
+            + 2;
+        let mut pem = Zeroizing::new(String::with_capacity(capacity));
+        pem.push_str(&credentials.private_key);
+        if !pem.ends_with('\n') {
+            pem.push('\n');
+        }
         pem.push_str(&credentials.certificate);
+        if !pem.ends_with('\n') {
+            pem.push('\n');
+        }
         pem.push_str(&credentials.client_chain);
         let identity =
             reqwest::Identity::from_pem(pem.as_bytes()).context("invalid mTLS identity")?;
@@ -433,12 +477,11 @@ impl Transport for MtlsTransport {
         result
     }
 }
-/// Renewal rotates the local key, persists the complete validated identity, and returns it.
-/// Rebuild MtlsTransport after success. Failure must stop the host cycle; never fall back to bearer.
-pub fn renew(
+/// Requests a rotated identity and validates it without persisting yet.
+/// Callers should validate remaining validity and build `MtlsTransport` before saving.
+pub fn renew_unpersisted(
     transport: &mut impl Transport,
     current: &Credentials,
-    store: &CredentialStore,
 ) -> Result<Credentials> {
     current.require_valid(Utc::now())?;
     let request = signing_request()?;
@@ -450,7 +493,17 @@ pub fn renew(
         ),
         Some(&serde_json::json!({"csr":request.csr})),
     )?;
-    let credentials = issued(value, request, current.tenant_id, Some(current.host_id))?;
+    issued(value, request, current.tenant_id, Some(current.host_id))
+}
+
+/// Renewal rotates the local key, persists the complete validated identity, and returns it.
+/// Rebuild MtlsTransport after success. Failure must stop the host cycle; never fall back to bearer.
+pub fn renew(
+    transport: &mut impl Transport,
+    current: &Credentials,
+    store: &CredentialStore,
+) -> Result<Credentials> {
+    let credentials = renew_unpersisted(transport, current)?;
     store.save(&credentials)?;
     Ok(credentials)
 }

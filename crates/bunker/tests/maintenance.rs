@@ -637,3 +637,31 @@ fn malformed_host_state_refuses_planning_and_execution() {
             .is_err());
     }
 }
+
+#[test]
+fn interrupted_deletion_of_expired_setup_group_finishes_remaining_siblings() {
+    let f = Fixture::new();
+    // Create an expired 2-root setup group and a newer replacement group.
+    let old_a = setup_scope(&f, "old a", 60, '1', 0, 2, "/fixture/a");
+    let old_b = setup_scope(&f, "old b", 60, '1', 1, 2, "/fixture/b");
+    setup_scope(&f, "new a", 0, '2', 0, 2, "/fixture/a");
+    setup_scope(&f, "new b", 0, '2', 1, 2, "/fixture/b");
+    let original = f.repo.maintenance_plan(&Policy::default()).unwrap();
+    assert_eq!(original.snapshots.len(), 2);
+    assert!(original.snapshots.contains(&old_a.id));
+    assert!(original.snapshots.contains(&old_b.id));
+    // Simulate a crash after persisting maintenance-journal and unlinking old_a, before old_b.
+    f.encrypted(
+        "maintenance-journal",
+        &json!({"version": 1, "plan": original}),
+        b"bunker-local-maintenance-v1",
+    );
+    fs::remove_file(f.repo.root().join("snapshots").join(&old_a.id)).unwrap();
+    let resumed = f.repo.maintenance_plan(&Policy::default()).unwrap();
+    assert!(resumed.interrupted);
+    assert_eq!(resumed.snapshots, vec![old_b.id.clone()]);
+    f.repo
+        .maintenance_execute(&resumed, &resumed.confirmation)
+        .unwrap();
+    assert!(!exists(&f.repo, "snapshots", &old_b.id));
+}

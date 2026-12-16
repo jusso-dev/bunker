@@ -472,6 +472,13 @@ impl<T: Transport> HostClient<T> {
         };
         let changes = metadata_changes(repo, &frozen)?;
         let diff_digest = protected_digest(repo, "restore-plan", &frozen)?;
+        let payload = json!({"snapshotId":self.identity.snapshot_id(snapshot)?,
+            "kind":restore_kind(&manifest, selection),
+            "manifestDigest":frozen.manifest_digest,"diffDigest":diff_digest,"changes":changes});
+        ensure!(
+            serde_json::to_vec(&payload)?.len() <= 256_000,
+            "restore request metadata exceeds 256 KB control-plane limit; select a file"
+        );
         let expires_at = Utc::now() + chrono::Duration::minutes(15);
         // Save the exact plan before any network mutation; an ambiguous POST is never retried.
         let intent = repo.save_request(
@@ -482,12 +489,7 @@ impl<T: Transport> HostClient<T> {
             json!({"intent":intent,"diff_digest":diff_digest}),
         )?;
         self.publish_snapshot(repo, snapshot)?;
-        let value = self.post(
-            "/restores",
-            &json!({"snapshotId":self.identity.snapshot_id(snapshot)?,
-            "kind":restore_kind(&manifest, selection),
-            "manifestDigest":frozen.manifest_digest,"diffDigest":diff_digest,"changes":changes}),
-        )?;
+        let value = self.post("/restores", &payload)?;
         let created: CreatedRequest = serde_json::from_value(value)
             .context("ambiguous restore creation response; do not retry")?;
         ensure!(
@@ -851,8 +853,14 @@ impl LocalBindings {
             !remote.end_of_session || self.session_handler,
             "end-of-session event capture is not integrated"
         );
+        let unique_channels: std::collections::BTreeSet<&str> =
+            remote.channels.iter().map(String::as_str).collect();
         ensure!(
-            remote.channels == ["ui"] || remote.channels == ["ui", "webhook"],
+            unique_channels.len() == remote.channels.len()
+                && unique_channels.contains("ui")
+                && unique_channels
+                    .iter()
+                    .all(|channel| matches!(*channel, "ui" | "webhook")),
             "unsupported notification channel"
         );
         ensure!(
@@ -1277,24 +1285,58 @@ impl ProductionHost {
             .client
             .local_restore_preview(repo, local_request_id)
     }
+    pub fn next_renewal_at(&self) -> DateTime<Utc> {
+        self.credentials.expires_at - chrono::Duration::seconds(crate::control_plane::RENEW_BEFORE)
+    }
+    pub fn refresh_identity(&mut self) -> Result<()> {
+        self.refresh()
+    }
+    fn try_reload_from_store(&mut self) -> Result<()> {
+        let Ok(disk) = self.store.load() else {
+            return Ok(());
+        };
+        if disk.tenant_id == self.credentials.tenant_id
+            && disk.host_id == self.credentials.host_id
+            && (disk.expires_at > self.credentials.expires_at
+                || (disk.expires_at == self.credentials.expires_at
+                    && disk.certificate_pem() != self.credentials.certificate_pem()))
+            && disk.require_valid(Utc::now()).is_ok()
+        {
+            let transport =
+                crate::control_plane::MtlsTransport::new(self.origin.clone(), &self.trust, &disk)?;
+            self.service.client = HostClient::new(transport, self.identity());
+            self.credentials = disk;
+        }
+        Ok(())
+    }
     fn refresh(&mut self) -> Result<()> {
+        // Pick up newer credentials rotated by a co-located daemon/hook process before
+        // rejecting an expired or superseded in-memory certificate.
+        self.try_reload_from_store()?;
         self.credentials.require_valid(Utc::now())?;
         if self.credentials.renewal_due(Utc::now()) {
-            let next = crate::control_plane::renew(
-                self.service.client.transport_mut(),
-                &self.credentials,
-                &self.store,
-            )?;
-            // A nearly expired issuing CA can return a short leaf. Pause operations until the
-            // administrator repairs CA validity; don't spin renewal or silently accept expiry.
-            ensure!(
-                !next.renewal_due(Utc::now()),
-                "renewed identity has less than one hour remaining"
-            );
-            let transport =
-                crate::control_plane::MtlsTransport::new(self.origin.clone(), &self.trust, &next)?;
-            self.service.client = HostClient::new(transport, self.identity());
-            self.credentials = next;
+            let _lock = self.store.lock_renewal()?;
+            self.try_reload_from_store()?;
+            if self.credentials.renewal_due(Utc::now()) {
+                let next = crate::control_plane::renew_unpersisted(
+                    self.service.client.transport_mut(),
+                    &self.credentials,
+                )?;
+                // A nearly expired issuing CA can return a short leaf. Pause operations until the
+                // administrator repairs CA validity; don't spin renewal or silently accept expiry.
+                ensure!(
+                    !next.renewal_due(Utc::now()),
+                    "renewed identity has less than one hour remaining"
+                );
+                let transport = crate::control_plane::MtlsTransport::new(
+                    self.origin.clone(),
+                    &self.trust,
+                    &next,
+                )?;
+                self.store.save(&next)?;
+                self.service.client = HostClient::new(transport, self.identity());
+                self.credentials = next;
+            }
         }
         Ok(())
     }
@@ -1365,5 +1407,43 @@ impl ProductionHost {
             local_request_id,
             bindings,
         )
+    }
+}
+
+#[cfg(test)]
+mod channel_order_tests {
+    use super::*;
+
+    #[test]
+    fn local_bindings_accepts_webhook_ui_channel_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::init(&temp.path().join("repo"), "test-passphrase-123456").unwrap();
+        let identity = HostIdentity::new(Uuid::new_v4(), Uuid::new_v4()).unwrap();
+        let mut remote: RemotePolicy = serde_json::from_value(serde_json::json!({
+            "name": "default",
+            "hostId": null,
+            "intervalMinutes": 60,
+            "endOfSession": false,
+            "retentionDays": 30,
+            "storage": "local",
+            "storageRef": "local-ref",
+            "keyRef": "local-key",
+            "sizeCapBytes": 1000000,
+            "exclusions": [],
+            "immutable": false,
+            "drCopy": false,
+            "residency": "unrestricted",
+            "massDeleteThreshold": 20,
+            "missedBackupMinutes": 120,
+            "restoreTestIntervalHours": 24,
+            "channels": ["webhook", "ui"]
+        }))
+        .unwrap();
+        let bindings = LocalBindings::local_repository(&repo, "local-ref", "local-key").unwrap();
+        assert!(bindings.validate(&repo, &remote, identity).is_ok());
+        remote.channels = vec!["webhook".into()];
+        assert!(bindings.validate(&repo, &remote, identity).is_err());
+        remote.channels = vec!["ui".into(), "ui".into()];
+        assert!(bindings.validate(&repo, &remote, identity).is_err());
     }
 }

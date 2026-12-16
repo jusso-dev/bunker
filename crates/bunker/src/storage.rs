@@ -98,7 +98,14 @@ impl StorageConfig {
                 })?,
             );
         }
-        build_operator(service, &options).map(|operator| operator.layer(RetryLayer::new()))
+        let result =
+            build_operator(service, &options).map(|operator| operator.layer(RetryLayer::new()));
+        for key in self.credential_env.keys() {
+            if let Some(secret) = options.get_mut(key) {
+                zeroize::Zeroize::zeroize(secret);
+            }
+        }
+        result
     }
     /// Operator plus Bunker transfer limits, for replication uploads.
     pub fn store(&self) -> Result<TransferStore> {
@@ -610,7 +617,9 @@ pub async fn recover_legacy_with_key_source(
     }
     ensure!(count > 0, "remote repository contains no snapshots");
     drop(repo);
+    crate::repository::sync_ambient_dir(staging.path())?;
     publish_recovery(staging.path(), destination)?;
+    let _ = staging.keep();
     crate::repository::sync_ambient_dir(parent)?;
     Ok(count)
 }

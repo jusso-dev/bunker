@@ -16,6 +16,8 @@ spec:
   activeDeadlineSeconds: 120
   ttlSecondsAfterFinished: 86400
   template:
+    metadata:
+      labels: {app.kubernetes.io/component: db-job}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
@@ -34,7 +36,7 @@ spec:
             - |
               import {readFileSync} from 'node:fs';
               import {spawnSync} from 'node:child_process';
-              const email = readFileSync('/run/bootstrap/email', 'utf8');
+              const email = readFileSync('/run/bootstrap/email', 'utf8').trim();
               const result = spawnSync(process.execPath, ['control-plane/node_modules/tsx/dist/cli.mjs',
                 'control-plane/scripts/bootstrap.ts', email, 'Yuma IT', 'Yuma IT'], {
                 input: readFileSync('/run/bootstrap/password'), stdio: ['pipe', 'inherit', 'inherit']
@@ -53,7 +55,10 @@ spec:
             - {name: tmp, mountPath: /tmp}
       volumes:
         - name: identity
-          secret: {secretName: bunker-identity, defaultMode: 0440}
+          secret:
+            secretName: bunker-identity
+            defaultMode: 0440
+            items: [{key: rds-ca.pem, path: rds-ca.pem}]
         - name: bootstrap
           secret: {secretName: bunker-bootstrap, defaultMode: 0440}
         - name: tmp

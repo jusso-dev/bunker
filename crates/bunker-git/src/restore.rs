@@ -101,14 +101,7 @@ impl ConfigState {
     fn install(&self, root: &Path) -> Result<()> {
         self.validate(usize::MAX)?;
         let path = root.join(".git/config");
-        install_file(&path, self.bytes.as_deref())?;
-        #[cfg(unix)]
-        if let Some(mode) = self.mode {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-            fs::File::open(&path)?.sync_all()?;
-        }
-        Ok(())
+        install_file_with_mode(&path, self.bytes.as_deref(), self.mode)
     }
     fn isolated() -> Self {
         Self {
@@ -221,22 +214,39 @@ impl GitBackup {
             objects.keys().cloned().collect::<BTreeSet<_>>() == m.packed_objects,
             "pack object inventory mismatch"
         );
-        // Check prerequisites against ONLY the target before importing any captured object.
-        for id in &m.prerequisites {
-            view.git(self)
-                .run(&["cat-file", "-e", id], &[])
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "missing remote prerequisite {id}; supply an appropriate clone offline"
-                    )
-                })?;
-        }
-        for (id, object) in &objects {
-            let got = view.git(self).text(
-                &["hash-object", "-w", "-t", &object.kind, "--stdin"],
-                &object.bytes,
+        // Check prerequisites against ONLY the target before importing any captured object,
+        // batched via `cat-file --batch-check` to avoid spawning O(N) git processes.
+        let prereqs: Vec<&String> = m.prerequisites.iter().collect();
+        for chunk in prereqs.chunks(4000) {
+            let mut input = String::with_capacity(chunk.len() * 41);
+            for id in chunk {
+                input.push_str(id);
+                input.push('\n');
+            }
+            let output = view.git(self).text(
+                &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                input.as_bytes(),
             )?;
-            ensure!(got.trim() == id, "imported object identity mismatch");
+            let lines: Vec<&str> = output.lines().collect();
+            ensure!(
+                lines.len() == chunk.len(),
+                "unexpected prerequisite check output"
+            );
+            for (expected, line) in chunk.iter().zip(lines) {
+                let mut parts = line.split_whitespace();
+                let got_id = parts.next().unwrap_or("");
+                let status = parts.next().unwrap_or("");
+                ensure!(
+                    got_id == expected.as_str()
+                        && matches!(status, "commit" | "tree" | "blob" | "tag")
+                        && parts.next().is_none(),
+                    "missing remote prerequisite {expected}; supply an appropriate clone offline"
+                );
+            }
+        }
+        if !objects.is_empty() {
+            view.git(self)
+                .run(&["unpack-objects", "--strict"], &capture.pack)?;
         }
         let roots: BTreeSet<_> = m
             .heads
@@ -741,11 +751,22 @@ fn install_index(root: &Path, bytes: Option<&[u8]>) -> Result<()> {
     install_file(&root.join(".git/index"), bytes)
 }
 fn install_file(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
+    install_file_with_mode(path, bytes, None)
+}
+fn install_file_with_mode(path: &Path, bytes: Option<&[u8]>, mode: Option<u32>) -> Result<()> {
     let parent = path.parent().context("missing metadata parent")?;
     fs::create_dir_all(parent)?;
     git::regular_path(parent)?;
     if let Some(bytes) = bytes {
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         file.write_all(bytes)?;
         file.as_file().sync_all()?;
         file.persist(path).map_err(|e| e.error)?;

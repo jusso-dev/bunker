@@ -7,6 +7,8 @@ spec:
   activeDeadlineSeconds: 120
   ttlSecondsAfterFinished: 86400
   template:
+    metadata:
+      labels: {app.kubernetes.io/component: db-job}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
@@ -53,4 +55,7 @@ spec:
             - {name: identity, mountPath: /run/secrets/bunker, readOnly: true}
       volumes:
         - name: identity
-          secret: {secretName: bunker-identity, defaultMode: 0440}
+          secret:
+            secretName: bunker-identity
+            defaultMode: 0440
+            items: [{key: rds-ca.pem, path: rds-ca.pem}]

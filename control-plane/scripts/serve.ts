@@ -120,15 +120,38 @@ let stopping = false;
 const stop = (code: number) => {
   if (stopping) return;
   stopping = true;
-  for (const server of servers) server.close();
-  child.kill("SIGTERM");
-  const deadline = setTimeout(() => {
+  const hardDeadline = setTimeout(() => {
     child.kill("SIGKILL");
     process.exit(code);
   }, 10000);
-  deadline.unref();
-  if (child.exitCode !== null || child.signalCode !== null) process.exit(code);
-  child.once("exit", () => process.exit(code));
+  hardDeadline.unref();
+  const stopChild = () => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      process.exit(code);
+    }
+    child.once("exit", () => process.exit(code));
+    child.kill("SIGTERM");
+  };
+  // Stop accepting new TLS connections and drain in-flight requests before stopping Next.js.
+  if (code !== 0 || child.exitCode !== null || child.signalCode !== null) {
+    for (const server of servers) server.close();
+    stopChild();
+    return;
+  }
+  const drain = Promise.all(
+    servers.map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          if (!server.listening) return resolve();
+          server.close(() => resolve());
+        }),
+    ),
+  );
+  const drainTimeout = new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 6500);
+    timer.unref();
+  });
+  void Promise.race([drain, drainTimeout]).then(stopChild);
 };
 child.on("error", () => stop(1));
 child.on("exit", () => stop(1));

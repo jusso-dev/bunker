@@ -69,6 +69,19 @@ def checksum(text, name):
     return match[1].lower()
 
 
+def _read_bounded(stream, limit, label):
+    chunks = []
+    total = 0
+    while True:
+        chunk = stream.read(min(65536, limit + 1 - total))
+        if not chunk:
+            return b''.join(chunks)
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f'{label} exceeds size limit')
+        chunks.append(chunk)
+
+
 def installer(content, windows):
     if windows:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
@@ -76,12 +89,14 @@ def installer(content, windows):
             if (len(entries) != 1 or entries[0].is_dir() or entries[0].file_size > 65536
                     or (entries[0].external_attr >> 16) & 0o170000 == 0o120000):
                 raise ValueError('archive must contain one regular install.py')
-            return archive.read(entries[0])
+            with archive.open(entries[0]) as member:
+                return _read_bounded(member, 65536, 'install.py')
     with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as archive:
         entries = [e for e in archive.getmembers() if e.name == 'install.py']
         if len(entries) != 1 or not entries[0].isfile() or entries[0].size > 65536:
             raise ValueError('archive must contain one regular install.py')
-        return archive.extractfile(entries[0]).read()
+        with archive.extractfile(entries[0]) as member:
+            return _read_bounded(member, 65536, 'install.py')
 
 
 def bootstrap(version, prefix, release_base=None):

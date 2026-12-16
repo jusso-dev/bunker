@@ -285,6 +285,24 @@ class ManifestTemplates(unittest.TestCase):
             digest = bootstrap.checksum(archive.with_name(archive.name + '.sha256').read_text(), archive.name)
             self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), digest)
 
+    def test_spoofed_zip_header_size_is_rejected_by_streaming_limit(self):
+        # Verify streaming byte caps directly (independent of Python zipfile's own header check).
+        with self.assertRaisesRegex(ValueError, 'exceeds size limit'):
+            bootstrap._read_bounded(io.BytesIO(b'A' * 65537), 65536, 'install.py')
+        self.assertEqual(bootstrap._read_bounded(io.BytesIO(b'A' * 65536), 65536, 'install.py'), b'A' * 65536)
+        # Craft a valid deflated ZIP whose headers claim 10 uncompressed bytes
+        # while the compressed stream actually expands past bootstrap.py's 65536-byte limit.
+        buf = io.BytesIO()
+        payload = os.urandom(90000)
+        with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('install.py', payload)
+        raw = bytearray(buf.getvalue())
+        fake_le = (10).to_bytes(4, 'little')
+        raw[22:26] = fake_le
+        cd = raw.rindex(b'PK\x01\x02')
+        raw[cd + 24:cd + 28] = fake_le
+        with self.assertRaises((ValueError, zipfile.BadZipFile)):
+            bootstrap.installer(bytes(raw), True)
 
 
 if __name__ == '__main__':

@@ -304,7 +304,7 @@ export function Console() {
       clearInterval(timer);
     };
   }, [refresh, signedIn, tenantId, handleError, loadMe]);
-  function switchTenant(id: string) {
+  function switchTenant(id: string, preserveHash = false) {
     sessionGeneration.current += 1;
     setTenantId(id);
     setData(empty);
@@ -315,9 +315,13 @@ export function Console() {
     setSelected(null);
     setEnrollmentToken("");
     setCompare([]);
+    setFilter("");
     setAlertFilters((f) => ({ ...f, host: "" }));
     setNotice("");
     setError("");
+    if (!preserveHash && window.location.hash.startsWith("#timeline")) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
   }
   // Shareable timeline links (#timeline?tenant=…&snapshot=…) survive reloads.
   async function openTimelineLink(link: TimelineLink, available: Tenant[]) {
@@ -352,7 +356,7 @@ export function Console() {
         return;
       }
       if (link.tenantId !== tenantId) {
-        switchTenant(link.tenantId);
+        switchTenant(link.tenantId, true);
         generation = sessionGeneration.current;
       }
       setSection("Timeline");
@@ -373,21 +377,24 @@ export function Console() {
   });
   useEffect(() => {
     const onPop = () => {
+      if (!signedIn) return;
       const link = parseTimelineHref(window.location.hash);
       if (link) void openLinkRef.current(link, tenants);
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [tenants]);
-  async function run(fn: () => Promise<void>) {
+  }, [signedIn, tenants]);
+  async function run(fn: () => Promise<void>): Promise<boolean> {
     const generation = sessionGeneration.current;
     setBusy(true);
     setError("");
     setNotice("");
     try {
       await fn();
+      return true;
     } catch (e) {
       if (generation === sessionGeneration.current) handleError(e);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -603,11 +610,29 @@ export function Console() {
             Metadata in your control plane.
           </p>
           <button
-            onClick={() =>
-              void run(async () => {
-                await logout(clearSession);
-              })
-            }
+            onClick={() => {
+              setBusy(true);
+              setError("");
+              setNotice("");
+              if (window.location.hash.startsWith("#timeline")) {
+                window.history.replaceState(
+                  null,
+                  "",
+                  window.location.pathname + window.location.search,
+                );
+              }
+              void logout(clearSession)
+                .catch((e: unknown) => {
+                  if (!(e instanceof ClientError && e.status === 401)) {
+                    const detail =
+                      e instanceof Error ? e.message : "Request failed";
+                    setError(
+                      `Signed out locally, but server sign-out failed (${detail}). Your session cookie may still be active until the server is reachable.`,
+                    );
+                  }
+                })
+                .finally(() => setBusy(false));
+            }}
           >
             Sign out
           </button>
@@ -738,9 +763,16 @@ export function Console() {
               </table>
             </div>
             {visible.length === 0 && (
-              <Empty title="No snapshots yet">
-                Enroll a host and configure its local storage to start reporting
-                backups.
+              <Empty
+                title={
+                  loadedSnapshots.length > 0
+                    ? "No matching snapshots"
+                    : "No snapshots yet"
+                }
+              >
+                {loadedSnapshots.length > 0
+                  ? "No loaded snapshots match the current filter. Clear the filter to view all snapshots."
+                  : "Enroll a host and configure its local storage to start reporting backups."}
               </Empty>
             )}
             <p className="muted">
@@ -1295,7 +1327,18 @@ export function Console() {
                               const remaining = await loadMe();
                               if (remaining) setNotice("Tenant access removed.");
                             } else {
-                              await refresh();
+                              const generation = sessionGeneration.current;
+                              const version = ++refreshVersion.current;
+                              const next = await refresh();
+                              if (
+                                generation !== sessionGeneration.current ||
+                                version !== refreshVersion.current
+                              )
+                                return;
+                              if (next) {
+                                setData(next.data);
+                                setCursors(next.cursors);
+                              }
                               setNotice("Tenant access removed.");
                             }
                           })
@@ -1480,7 +1523,7 @@ function PolicyEditor({
   policies: PolicyRow[];
   hosts: Host[];
   disabled: boolean;
-  save: (p: Policy) => Promise<void>;
+  save: (p: Policy) => Promise<boolean>;
 }) {
   const [policy, setPolicy] = useState<Policy>(
     policies.find((p) => p.body.hostId === null)?.body ?? defaults,
@@ -1504,11 +1547,11 @@ function PolicyEditor({
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    await save({
+    const ok = await save({
       ...policy,
       exclusions: policy.exclusions.filter((x) => x.length > 0),
     });
-    setDirty(false);
+    if (ok) setDirty(false);
   };
   const numericFields = [
     ["intervalMinutes", "Backup interval (minutes)", 5, 10080],

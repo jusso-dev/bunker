@@ -462,22 +462,47 @@ impl GitBackup {
     fn object(&self, view: &View, id: &str) -> Result<Object> {
         valid_oid(id)?;
         let git = view.git(self);
-        let size: usize = git.text(&["cat-file", "-s", id], &[])?.trim().parse()?;
+        let input = format!("{id}\n");
+        let raw = git.run(&["cat-file", "--batch"], input.as_bytes())?;
+        let nl = raw
+            .iter()
+            .position(|&b| b == b'\n')
+            .context("malformed cat-file --batch header")?;
+        let header = std::str::from_utf8(&raw[..nl]).context("invalid cat-file header")?;
+        let mut parts = header.split(' ');
+        let got_id = parts.next().context("missing oid in cat-file header")?;
+        let kind = parts.next().context("missing type in cat-file header")?;
+        let size_str = parts.next().context("missing size in cat-file header")?;
+        ensure!(
+            parts.next().is_none() && got_id == id,
+            "Git object identity mismatch"
+        );
+        ensure!(
+            ["commit", "tree", "blob", "tag"].contains(&kind),
+            "unsupported Git object type"
+        );
+        let size: usize = size_str.parse()?;
         ensure!(
             size <= self.limits.max_object_bytes,
             "Git object size cap exceeded"
         );
-        let kind = git.text(&["cat-file", "-t", id], &[])?.trim().to_owned();
+        let body_start = nl + 1;
+        let body_end = body_start
+            .checked_add(size)
+            .context("Git object size overflow")?;
         ensure!(
-            ["commit", "tree", "blob", "tag"].contains(&kind.as_str()),
-            "unsupported Git object type"
+            raw.len() == body_end + 1 && raw[body_end] == b'\n',
+            "Git object length mismatch"
         );
-        let bytes = git.run(&["cat-file", &kind, id], &[])?;
+        let bytes = raw[body_start..body_end].to_vec();
         ensure!(
-            bytes.len() == size && pack::oid(&kind, &bytes) == id,
+            pack::oid(kind, &bytes) == id,
             "Git object identity mismatch"
         );
-        Ok(Object { kind, bytes })
+        Ok(Object {
+            kind: kind.to_owned(),
+            bytes,
+        })
     }
     fn check_path(&self, view: &View, entry: &IndexEntry, policy: &CapturePolicy) -> Result<()> {
         safe_path(&entry.path)?;
@@ -494,10 +519,12 @@ impl GitBackup {
         let reason = exclusions.reason(path)?;
         // Ordinary source/build/binary bytes remain exact. Hard secret exclusions and
         // configured exclusions apply everywhere; full discovery policy applies agent roots.
-        let agent =
-            entry.path.split('/').next().is_some_and(|p| {
-                [".claude", ".cursor", ".codex", ".copilot", ".kiro"].contains(&p)
-            });
+        let agent = entry.path.split('/').any(|p| {
+            matches!(
+                p.to_ascii_lowercase().as_str(),
+                ".claude" | ".cursor" | ".codex" | ".copilot" | ".kiro" | ".agents"
+            )
+        });
         let sensitive = matches!(
             reason,
             Some(

@@ -99,15 +99,19 @@ fn secret_key(key: &str) -> bool {
 }
 
 fn suspicious_value(value: &str) -> bool {
-    // Any query or userinfo can carry credentials, independent of parameter name.
-    if value.split_once("://").is_some_and(|(_, rest)| {
-        rest.contains('?')
-            || rest
-                .split('/')
+    // Inspect EVERY URL occurrence in a string (e.g. multi-command strings);
+    // any query or userinfo can carry credentials independent of parameter name.
+    for (idx, _) in value.match_indices("://") {
+        let rest = &value[idx + 3..];
+        let url_part = rest.split_whitespace().next().unwrap_or("");
+        if url_part.contains('?')
+            || url_part
+                .split(['/', '?', '#'])
                 .next()
                 .is_some_and(|authority| authority.contains('@'))
-    }) {
-        return true;
+        {
+            return true;
+        }
     }
     if contains_sensitive_assignment(value) || contains_sensitive_flag(value) {
         return true;

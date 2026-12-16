@@ -8,8 +8,10 @@ spec:
     matchLabels: {app.kubernetes.io/name: bunker, app.kubernetes.io/instance: {{ .Release.Name | quote }}}
   policyTypes: [Ingress, Egress]
   ingress:
-    - from:
-        - podSelector: {}
+    - {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       ports: [{port: 8443, protocol: TCP}, {port: 8444, protocol: TCP}]
   egress:
     - to:

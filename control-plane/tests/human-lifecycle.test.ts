@@ -852,4 +852,22 @@ async function paginationTests(t: import("node:test").TestContext) {
       );
     },
   );
+  await t.test(
+    "tenant admins cannot attach existing accounts across organization boundaries",
+    async () => {
+      const f1 = await fixture();
+      const f2 = await fixture();
+      const [admin1] = f1.users;
+      const [, , victim] = f2.users;
+      const crossOrg = await call(f1.path("members"), admin1.cookie, {
+        email: victim.email,
+        role: "viewer",
+      });
+      assert.equal(crossOrg.status, 403);
+      const foreignMembers = await call(f1.path("members"), admin1.cookie);
+      assert.ok(
+        !foreignMembers.data.some((m: { id: string }) => m.id === victim.id),
+      );
+    },
+  );
 }

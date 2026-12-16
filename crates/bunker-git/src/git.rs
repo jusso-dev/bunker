@@ -29,14 +29,21 @@ pub(crate) fn regular_path(path: &Path) -> Result<()> {
 
 pub(crate) fn read(path: &Path, cap: usize) -> Result<Vec<u8>> {
     regular_path(path)?;
-    let m = fs::metadata(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let m = file.metadata()?;
     ensure!(
         m.is_file() && m.len() <= cap as u64,
         "nonregular or oversized metadata"
     );
     let mut out = Vec::new();
-    fs::File::open(path)?
-        .take((cap as u64).saturating_add(1))
+    file.take((cap as u64).saturating_add(1))
         .read_to_end(&mut out)?;
     ensure!(out.len() <= cap, "metadata exceeds size cap");
     Ok(out)
