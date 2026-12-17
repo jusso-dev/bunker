@@ -6,7 +6,7 @@ Bunker snapshots eligible workspace files and explicitly configured global agent
 
 > **Status: experimental implementation, not a completed v1.** Local encrypted snapshots, reviewed file restores, discovery adapters, encrypted replication, and a development control plane are implemented. Production identity, managed keys, Git recovery and version-protected S3/Azure replication are implemented with fixture coverage. Live-provider, native-agent, cross-platform and several workflow acceptance requirements remain incomplete. See [the acceptance evidence](docs/issue-evidence.md) before relying on a backup.
 
-Start with the [local quick start](docs/user/quickstart.md), [restore runbook](docs/user/restore.md), and [security model](docs/user/security.md). Run `cargo test --workspace` and `pnpm test` from this checkout; use Rust 1.91+ and the pnpm version pinned in `package.json`.
+Start with the [local quick start](docs/user/quickstart.md), [restore runbook](docs/user/restore.md), and [security model](docs/user/security.md). Run `cargo test --workspace` and `pnpm test` from this checkout; use Rust 1.95+ and the pnpm version pinned in `package.json`.
 
 ## Why
 

@@ -1,6 +1,6 @@
 # Install, packages and services
 
-No signed release, notarised macOS package, Homebrew tap, winget submission or published MSI is claimed. Build from source for development. Rust 1.91+ and the platform linker are required; the Linux GNU build is dynamically linked and is not a universal static binary.
+No signed release, notarised macOS package, Homebrew tap, winget submission or published MSI is claimed. Build from source for development. Rust 1.95+ and the platform linker are required; the Linux GNU build is dynamically linked and is not a universal static binary.
 
 ```sh
 cargo install --locked --path crates/bunker
