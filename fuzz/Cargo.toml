@@ -21,6 +21,3 @@ bench = false
 
 [workspace]
 members = ["."]
-
-[patch.crates-io]
-reqsign-azure-storage = { path = "../vendor/reqsign-azure-storage" }
