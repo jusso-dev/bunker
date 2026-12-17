@@ -1,6 +1,6 @@
 # Local quick start
 
-Use Rust 1.91 or newer. From a checkout, run `cargo build --locked --package bunker` and use `target/debug/bunker` (Windows: `target\debug\bunker.exe`), or [install a locally built package](install.md). The commands below assume `bunker` is on `PATH` and a POSIX shell.
+Use Rust 1.95 or newer. From a checkout, run `cargo build --locked --package bunker` and use `target/debug/bunker` (Windows: `target\debug\bunker.exe`), or [install a locally built package](install.md). The commands below assume `bunker` is on `PATH` and a POSIX shell.
 
 Create a disposable workspace and a separate repository. Repositories must be outside the workspace. Do not place a repository under the directory being backed up.
 

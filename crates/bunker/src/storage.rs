@@ -258,11 +258,20 @@ fn required<'a>(options: &'a BTreeMap<String, String>, key: &str) -> Result<&'a 
             format!("explicit storage {key} is required; ambient fallback is disabled")
         })
 }
+/// Install the non-RSA RustCrypto backend for reqsign 4.x once per process.
+/// Because `reqsign-crypto-rustcrypto` is depended on with `default-features = false`,
+/// only HMAC/SHA/MD5 primitives are compiled; RSA certificate signing is excluded.
+fn ensure_reqsign_crypto_provider() {
+    let _ =
+        reqsign_core::crypto::install_default(reqsign_crypto_rustcrypto::RustCryptoProvider::new());
+}
+
 /// Typed S3/Azure builders replace, rather than prepend to, the default chain.
 /// No environment, profile, SSO, workload identity, IMDS or certificate provider
-/// is reachable from these operators. reqsign's RSA code remains linked but is
-/// not selected by this application's static-only credential chains.
+/// is reachable from these operators. OpenDAL's `reqsign-default-crypto` feature
+/// is disabled so `rsa` is not compiled into Bunker's static-only credential chains.
 fn build_operator(service: &str, options: &BTreeMap<String, String>) -> Result<Operator> {
+    ensure_reqsign_crypto_provider();
     match service {
         "s3" => {
             let endpoint = required(options, "endpoint")?;
@@ -281,9 +290,7 @@ fn build_operator(service: &str, options: &BTreeMap<String, String>) -> Result<O
                 .root(options.get("root").map(String::as_str).unwrap_or("/"))
                 .disable_config_load()
                 .disable_ec2_metadata()
-                .credential_provider_chain(
-                    reqsign_core::ProvideCredentialChain::new().push(provider),
-                );
+                .credential_provider(reqsign_core::ProvideCredentialChain::new().push(provider));
             Operator::new(builder).map_err(|_| anyhow::anyhow!("invalid explicit S3 configuration"))
         }
         "azblob" => {
@@ -318,9 +325,7 @@ fn build_operator(service: &str, options: &BTreeMap<String, String>) -> Result<O
                 .container(required(options, "container")?)
                 .endpoint(endpoint)
                 .root(options.get("root").map(String::as_str).unwrap_or("/"))
-                .credential_provider_chain(
-                    reqsign_core::ProvideCredentialChain::new().push(provider),
-                );
+                .credential_provider(reqsign_core::ProvideCredentialChain::new().push(provider));
             if let Some(name) = options.get("account_name") {
                 builder = builder.account_name(name);
             }
@@ -402,7 +407,7 @@ async fn copy_verified_with(
     throttle: Option<&TransferStore>,
 ) -> Result<()> {
     ensure!(
-        operator.info().capability().write_with_if_not_exists,
+        operator.info().capability().write_with_if_not_exists(),
         "backend lacks conditional create; refusing overwrite-prone replication"
     );
     let expected = blake3::hash(&bytes);

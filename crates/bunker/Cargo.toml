@@ -25,11 +25,30 @@ hmac = "0.13"
 sha2 = "0.11"
 url = "2.5.9"
 httpdate = "1"
-reqsign-core = { version = "=3.3.3", default-features = false }
-reqsign-aws-v4 = { version = "=3.4.0", default-features = false }
-reqsign-azure-storage = { version = "=3.3.0", default-features = false }
+reqsign-core = { version = "=4.0.0", default-features = false }
+reqsign-aws-v4 = { version = "=4.0.0", default-features = false }
+reqsign-azure-storage = { version = "=4.0.0", default-features = false }
+reqsign-crypto-rustcrypto = { version = "=1.0.0", default-features = false }
 libc = "0.2"
-opendal = { version = "0.59.5", features = ["services-s3", "services-azblob", "services-gdrive", "services-onedrive", "services-fs", "services-memory"] }
+# Disable opendal's default `reqsign-default-crypto` feature so vulnerable `rsa`
+# (RUSTSEC-2023-0071) is never pulled into the resolved build; Bunker uses
+# static-only HMAC/SAS credential chains for S3 and Azure Blob.
+opendal = { version = "0.60.0", default-features = false, features = [
+    "auto-register-services",
+    "auto-simulate",
+    "http-transport-reqwest",
+    "executors-tokio",
+    "layers-concurrent-limit",
+    "layers-logging",
+    "layers-retry",
+    "layers-timeout",
+    "services-s3",
+    "services-azblob",
+    "services-gdrive",
+    "services-onedrive",
+    "services-fs",
+    "services-memory",
+] }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 openssl = { version = "0.10", features = ["vendored"] }
@@ -60,5 +79,5 @@ windows-sys = { version = "0.61", features = [
 assert_cmd = "2"
 predicates = "3"
 # Emulator tests inject a client that trusts only the generated test CA.
-opendal-http-transport-reqwest = "=0.59.5"
+opendal-http-transport-reqwest = "=0.60.0"
 reqwest-opendal = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls"] }

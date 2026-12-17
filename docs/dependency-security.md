@@ -1,8 +1,8 @@
 # Dependency security: RUSTSEC-2023-0071 (`rsa`)
 
-Status as of 29-10-2026: **removed from the resolved Bunker build, without an audit ignore**. The upstream advisory remains open. Bunker now carries a small, default-compatible feature patch in `vendor/reqsign-azure-storage`: certificate credentials and their `rsa`/JWT dependencies are optional, and both Bunker and OpenDAL disable that feature. The static-only credential chains remain enforced.
+Status as of 17-12-2026: **resolved upstream and removed from Bunker's resolved build, without a local vendor patch or audit ignore**. Upstream `reqsign-azure-storage` 4.0.0 and `opendal` 0.60.0 decoupled the RSA crypto backend from Azure Blob signing. Bunker disables OpenDAL's default `reqsign-default-crypto` feature (`default-features = false` with explicit service/layer/transport features) and installs `reqsign-crypto-rustcrypto` 1.0.0 with `default-features = false` (HMAC/SHA/MD5 only, without `rsa`), so `rsa` is not compiled into Bunker, the static-only credential chains remain enforced, and the previous local `vendor/reqsign-azure-storage` patch has been removed.
 
-`cargo check --workspace`, four upstream static-provider unit tests with the certificate feature disabled, and the resolved dependency-tree check passed. `cargo audit --no-fetch` passed against 1,381 cached advisories after updating `webpki-root-certs` to 1.0.11 for RUSTSEC-2026-0383. No live cloud request was made. See patch provenance in repository file `vendor/reqsign-azure-storage/BUNKER-PATCH.md`. The analysis below records the original upstream dependency and why the patch is necessary.
+The historical analysis below records the original 0.59.5 / 3.3.0 upstream dependency and why the earlier patch was necessary.
 
 ## Original finding
 

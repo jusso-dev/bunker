@@ -1,8 +1,7 @@
-FROM rust:1.91-bookworm AS build
+FROM rust:1.95-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY vendor ./vendor
 RUN cargo build --locked --release --package bunker
 
 FROM debian:bookworm-slim

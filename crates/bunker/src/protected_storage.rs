@@ -1272,7 +1272,8 @@ mod signature_tests {
     #[test]
     fn s3_and_azure_rest_signatures_match_reqsign_offline() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let context = reqsign_core::Context::new();
+            let context = reqsign_core::Context::new()
+                .with_crypto(reqsign_crypto_rustcrypto::RustCryptoProvider::new());
             for azure in [false, true] {
                 let provider = if azure {
                     Provider::Azure { account: "fixture".into(), key: Zeroizing::new(vec![0;32]) }
