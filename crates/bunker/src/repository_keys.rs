@@ -188,14 +188,14 @@ fn key_identity(key: &[u8; 32]) -> String {
         .to_hex()
         .to_string()
 }
-fn open_locked(path: &Path) -> Result<(PathBuf, Dir, fs::File)> {
+fn open_locked(path: &Path) -> Result<(PathBuf, Dir, FileLock)> {
     open_locked_with_wait(path, std::time::Duration::ZERO)
 }
 
 fn open_locked_with_wait(
     path: &Path,
     wait: std::time::Duration,
-) -> Result<(PathBuf, Dir, fs::File)> {
+) -> Result<(PathBuf, Dir, FileLock)> {
     let root = path.canonicalize().context("repository does not exist")?;
     let dir = Dir::open_ambient_dir(&root, ambient_authority())?;
     let mut options = OpenOptions::new();
@@ -212,16 +212,8 @@ fn open_locked_with_wait(
     }
     let lock = dir.open_with("lock", &options)?.into_std();
     ensure!(lock.metadata()?.is_file(), "repository lock is not a file");
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        match lock.try_lock_exclusive() {
-            Ok(()) => return Ok((root, dir, lock)),
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(err) => return Err(err).context("repository is busy"),
-        }
-    }
+    let lock = FileLock::try_exclusive_for(lock, wait).context("repository is busy")?;
+    Ok((root, dir, lock))
 }
 
 #[cfg(unix)]

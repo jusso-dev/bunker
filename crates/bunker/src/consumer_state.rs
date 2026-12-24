@@ -4,6 +4,7 @@ use crate::{
         ConsumerEvidence, ConsumerLocation, EvidenceSink, PersistenceError, RefreshTokenSink,
         MAX_EVIDENCE,
     },
+    file_lock::FileLock,
     storage::StorageConfig,
 };
 use anyhow::{ensure, Context, Result};
@@ -12,7 +13,6 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
-use fs2::FileExt;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -24,7 +24,7 @@ pub struct ConsumerState {
     dir: Dir,
     reference: String,
     location: ConsumerLocation,
-    _lock: std::fs::File,
+    _lock: FileLock,
 }
 fn validate_credential(value: &str) -> Result<()> {
     ensure!(
@@ -82,8 +82,7 @@ impl ConsumerState {
         }
         #[cfg(windows)]
         crate::win_acl::check_file(&lock).context("unsafe consumer state lock")?;
-        lock.try_lock_exclusive()
-            .context("consumer state is busy")?;
+        let lock = FileLock::try_exclusive(lock).context("consumer state is busy")?;
         let state = Self {
             directory,
             dir,

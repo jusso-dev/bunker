@@ -1,4 +1,4 @@
-use crate::{crypto, policy::Policy};
+use crate::{crypto, file_lock::FileLock, policy::Policy};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
@@ -124,7 +124,7 @@ pub struct Repository {
     dir: Dir,
     key: Zeroizing<[u8; 32]>,
     header_digest: std::sync::RwLock<[u8; 32]>,
-    _lock: fs::File,
+    _lock: FileLock,
 }
 
 pub fn now() -> u64 {
