@@ -66,6 +66,18 @@ pub fn open(key: &[u8; 32], ciphertext: &[u8], context: &[u8]) -> Result<Zeroizi
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Repository headers do not record the Argon2 parameters, so a dependency
+    /// update that changed them would lock users out of existing repositories.
+    /// Expected value from argon2 0.5.3, matching OpenSSL's ARGON2ID (t=2, m=19456, p=1).
+    #[test]
+    fn passphrase_derivation_is_stable_across_argon2_versions() {
+        let key = derive("correct horse battery", b"bunker-kat-salt!").unwrap();
+        assert_eq!(
+            hex::encode(*key),
+            "948a240494bfee5c6516028560a701c7c7429d79587eef67b8adfc607612b4d3"
+        );
+    }
+
     #[test]
     fn authenticated_and_context_bound() {
         let key = random();
