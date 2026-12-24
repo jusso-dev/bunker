@@ -11,7 +11,7 @@ pub(crate) fn oid(kind: &str, bytes: &[u8]) -> String {
     let mut h = Sha1::new();
     h.update(format!("{kind} {}\0", bytes.len()));
     h.update(bytes);
-    format!("{:x}", h.finalize())
+    hex::encode(h.finalize())
 }
 fn kind_num(kind: &str) -> Result<u8> {
     Ok(match kind {

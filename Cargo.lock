@@ -645,6 +645,7 @@ dependencies = [
  "anyhow",
  "bunker-discovery",
  "flate2",
+ "hex",
  "libc",
  "serde",
  "serde_json",
