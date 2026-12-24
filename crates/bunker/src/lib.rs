@@ -4,6 +4,7 @@ pub mod consumer_state;
 pub mod consumer_storage;
 pub mod control_plane;
 pub mod crypto;
+mod file_lock;
 pub mod host_runtime;
 pub mod host_service;
 pub mod host_storage;

@@ -1,4 +1,4 @@
-use crate::{crypto, policy::Policy};
+use crate::{crypto, file_lock::FileLock, policy::Policy};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
@@ -18,6 +18,10 @@ use zeroize::Zeroizing;
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
+/// walkdir 3 otherwise keeps every ancestor open, so a deep tree exhausts the 256
+/// descriptors launchd allows and the snapshot omits whatever lies below. Beyond
+/// this depth it reopens directories by path.
+const MAX_OPEN_DIRECTORIES: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,7 +128,7 @@ pub struct Repository {
     dir: Dir,
     key: Zeroizing<[u8; 32]>,
     header_digest: std::sync::RwLock<[u8; 32]>,
-    _lock: fs::File,
+    _lock: FileLock,
 }
 
 pub fn now() -> u64 {
@@ -598,6 +602,7 @@ impl Repository {
         let mut total = 0u64;
         let mut walker = walkdir::WalkDir::new(&workspace)
             .follow_links(false)
+            .max_open(MAX_OPEN_DIRECTORIES)
             .sort_by_file_name()
             .into_iter();
         let mut visited = 0usize;

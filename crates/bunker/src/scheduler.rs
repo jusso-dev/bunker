@@ -1,4 +1,5 @@
 use crate::{
+    file_lock::FileLock,
     policy::Policy,
     repository::{durable_write, now, KeySource, Manifest, Repository},
 };
@@ -435,7 +436,7 @@ fn fallback_status_socket_path(repo_path: &Path, create_dir: bool) -> Result<Pat
     Ok(base.join(format!("{}.sock", &hash[..32])))
 }
 /// One scheduler (standalone or host) per repository.
-pub(crate) fn daemon_lock(repo_path: &Path) -> Result<fs::File> {
+pub(crate) fn daemon_lock(repo_path: &Path) -> Result<FileLock> {
     let mut lock_options = fs::OpenOptions::new();
     lock_options
         .read(true)
@@ -448,8 +449,7 @@ pub(crate) fn daemon_lock(repo_path: &Path) -> Result<fs::File> {
         lock_options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let daemon_lock = lock_options.open(repo_path.join("daemon.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&daemon_lock).context("daemon already running")?;
-    Ok(daemon_lock)
+    FileLock::try_exclusive(daemon_lock).context("daemon already running")
 }
 /// Owner-only, non-blocking status socket; call only while holding the daemon lock.
 #[cfg(unix)]

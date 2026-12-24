@@ -553,3 +553,32 @@ fn requests_are_expiring_and_single_use() {
         .decide_request(id, true, Some(&plan.confirmation))
         .is_err());
 }
+
+/// Service managers commonly allow 256 descriptors, so traversal must not hold
+/// one open for every level of a deep workspace. Directories only: outside Linux,
+/// cap-std separately needs a descriptor per level to read a file safely.
+#[cfg(unix)]
+#[test]
+fn deep_traversal_completes_under_a_low_descriptor_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    drop(repo(temp.path()));
+    let work = workspace(temp.path());
+    fs::create_dir_all(work.join(["d"; 200].join("/"))).unwrap();
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "ulimit -n 128 && exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_bunker"))
+        .arg("--repo")
+        .arg(temp.path().join("repository"))
+        .args(["snapshot", "--workspace"])
+        .arg(&work)
+        .env("BUNKER_PASSPHRASE", "fixture-passphrase-only")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(manifest["diagnostics"], serde_json::json!([]));
+}

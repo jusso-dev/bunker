@@ -358,6 +358,7 @@ impl Repository {
             reject_symlinks(&dir, ".git/refs")?;
             for entry in walkdir::WalkDir::new(destination.join(".git/refs"))
                 .follow_links(false)
+                .max_open(MAX_OPEN_DIRECTORIES)
                 .into_iter()
             {
                 let entry = entry?;

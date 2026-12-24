@@ -1,18 +1,33 @@
 version: 2
+# Minor and patch updates share one pull request per ecosystem. Each pull request
+# runs a macOS job, and a dozen at once exceeds hosted macOS capacity: queued jobs
+# are then cancelled and reported as failures. Major updates stay separate.
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        update-types: [minor, patch]
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    groups:
+      cargo:
+        update-types: [minor, patch]
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
+    groups:
+      npm:
+        update-types: [minor, patch]
   - package-ecosystem: pip
     directory: /packaging
     schedule:
       interval: weekly
+    groups:
+      pip:
+        update-types: [minor, patch]

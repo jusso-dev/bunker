@@ -4,6 +4,7 @@ use crate::{
     consumer_replication::ConsumerReport,
     consumer_state::ConsumerState,
     consumer_storage::ConsumerBackend,
+    file_lock::FileLock,
     host_service::RemotePolicy,
     protected_replication::{PairedStore, ProtectedReport},
     protected_storage::ProtectedBackend,
@@ -14,7 +15,6 @@ use anyhow::{ensure, Context, Result};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{ambient_authority, fs::Dir};
 use chrono::{DateTime, Duration, Utc};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -848,7 +848,7 @@ fn local_object(repo: &Repository, path: &str, receipt: &Receipt) -> Result<Vec<
 /// Exclusive custody directory lock prevents concurrent receipt/report replacement.
 struct Custody {
     dir: Dir,
-    _lock: fs::File,
+    _lock: FileLock,
 }
 impl Custody {
     fn open(path: &Path) -> Result<Self> {
@@ -867,8 +867,7 @@ impl Custody {
         }
         let lock = dir.open_with("lock", &options)?.into_std();
         private_file(&lock)?;
-        lock.try_lock_exclusive()
-            .context("host storage custody is busy")?;
+        let lock = FileLock::try_exclusive(lock).context("host storage custody is busy")?;
         Ok(Self { dir, _lock: lock })
     }
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
