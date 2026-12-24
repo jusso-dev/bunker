@@ -1365,8 +1365,19 @@ fn run() -> Result<()> {
         | Command::Mcp { .. } => unreachable!(),
     }
 }
+/// Windows gives the main thread 1 MiB, which debug builds nearly exhaust while
+/// parsing arguments. Use the 8 MiB Unix default on every platform.
+const STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() {
-    if let Err(error) = run() {
+    let result = std::thread::Builder::new()
+        .name("cli".into())
+        .stack_size(STACK_BYTES)
+        .spawn(run)
+        .expect("failed to start the CLI thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    if let Err(error) = result {
         if let Some(exit) = error.downcast_ref::<SessionExit>() {
             std::process::exit(exit.0);
         }

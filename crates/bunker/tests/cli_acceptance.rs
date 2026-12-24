@@ -541,3 +541,17 @@ fn cli_reference_documents_every_subcommand_and_long_flag() {
         "docs/user/cli.md is missing: {missing:#?}"
     );
 }
+
+/// Windows gives the main thread 1 MiB; a smaller limit here proves the CLI does
+/// not depend on it.
+#[cfg(unix)]
+#[test]
+fn cli_does_not_depend_on_the_main_thread_stack_size() {
+    let output = Command::new("/bin/sh")
+        .args(["-c", "ulimit -s 512 && exec \"$1\" --help", "sh"])
+        .arg(env!("CARGO_BIN_EXE_bunker"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.status);
+    assert!(!output.stdout.is_empty());
+}
